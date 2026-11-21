@@ -25,9 +25,11 @@
     "test": "vitest run --coverage",
     "test:unit": "vitest run src",
     "test:integration": "vitest run test/integration",
+    "test:e2e": "npm run build && npm run typecheck:e2e && vitest run --config vitest.e2e.config.ts",
+    "typecheck:e2e": "tsc -p tsconfig.e2e.json",
     "test:watch": "vitest",
     "check:package": "publint --strict",
-    "ci": "npm run lint && npm run typecheck && npm test && npm run build && npm run check:package",
+    "ci": "npm run lint && npm run typecheck && npm test && npm run build && npm run typecheck:e2e && npm run check:package",
     "clean": "rimraf dist coverage"
   },
   "peerDependencies": {

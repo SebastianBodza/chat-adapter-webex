@@ -39,5 +39,10 @@ export default tseslint.config(
     rules: {
       "@typescript-eslint/no-non-null-assertion": "off",
     },
+  },
+  {
+    // The live e2e suite reports setup progress and adapter warnings on the console.
+    files: ["test/e2e/**/*.ts"],
+    rules: { "no-console": "off" },
   }
 );
