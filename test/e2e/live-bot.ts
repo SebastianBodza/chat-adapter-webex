@@ -311,6 +311,8 @@ export function pressButton(
   return bot.user.submitCard(message.id, { ...action.data, ...inputs });
 }
 
+const MAX_RATE_LIMIT_WAIT_MS = 90_000;
+
 /**
  * Wraps `target` so its async methods wait out Webex rate limits
  * (`AdapterRateLimitError`, honouring `retry-after`) and retry, up to 3 times;
@@ -331,6 +333,8 @@ export function patient<T extends object>(target: T): T {
           } catch (error) {
             if (!(error instanceof AdapterRateLimitError) || attempt >= 3) throw error;
             const waitMs = ((error.retryAfter ?? 30) + 1) * 1000;
+            // Fail with the rate limit itself rather than a later test timeout.
+            if (waitMs > MAX_RATE_LIMIT_WAIT_MS) throw error;
             console.warn(`[e2e] Webex rate limit, retrying ${String(property)} in ${waitMs / 1000}s`);
             await new Promise((resolve) => setTimeout(resolve, waitMs));
             return retry(value.apply(object, args) as Promise<unknown>, attempt + 1);

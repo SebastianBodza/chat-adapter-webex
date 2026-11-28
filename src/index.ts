@@ -59,6 +59,7 @@ import type {
 const DEFAULT_WEBEX_BASE_URL = "https://webexapis.com/v1";
 const DM_ROOT_SENTINEL = "root";
 const DM_ROOM_PREFIX = "dm:";
+const AUTHOR_LOOKUP_BATCH = 5;
 const EMOJI_PLACEHOLDER_REGEX = /\{\{emoji:([a-z0-9_]+)\}\}/gi;
 const HMAC_SHA1_HEX_LENGTH = 40;
 const MAX_WEBEX_PAGE_SIZE = 100;
@@ -1276,6 +1277,12 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     return this.roomTypeCache.get(roomId) === "direct";
   }
 
+  /**
+   * Parses a raw Webex message synchronously. Webex messages carry no display
+   * name or person type, so `author.fullName` and `author.isBot` come from the
+   * adapter's person cache: authors it has not looked up yet (through webhooks,
+   * history or fetchMessage) are named by email until then.
+   */
   parseMessage(raw: WebexMessage): Message<WebexMessage> {
     if (raw.roomType) {
       this.roomTypeCache.set(raw.roomId, raw.roomType);
@@ -1298,7 +1305,8 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
   ): Message<WebexMessage> {
     const text = raw.markdown || raw.text || "";
     // Webex message objects carry no display name or person type; both come
-    // from the person, which loadAuthors() puts in the cache before parsing.
+    // from the person cache, which the adapter's own fetch paths fill through
+    // loadAuthors() before parsing (see parseMessage for the public path).
     const person = raw.personId ? this.personCache.get(raw.personId) : undefined;
     const displayName =
       raw.personDisplayName || person?.displayName || person?.nickName;
@@ -1526,7 +1534,16 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
         personIds.add(message.personId);
       }
     }
-    await Promise.all([...personIds].map((personId) => this.getPerson(personId)));
+    // A few at a time: each is a /people request, and history pages can have
+    // many authors. Failures fall back to the email and are retried next time.
+    const pending = [...personIds];
+    for (let index = 0; index < pending.length; index += AUTHOR_LOOKUP_BATCH) {
+      await Promise.all(
+        pending
+          .slice(index, index + AUTHOR_LOOKUP_BATCH)
+          .map((personId) => this.getPerson(personId))
+      );
+    }
   }
 
   private async getPerson(personId: string): Promise<WebexPerson | undefined> {
