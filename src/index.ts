@@ -61,6 +61,16 @@ const DM_ROOT_SENTINEL = "root";
 const DM_ROOM_PREFIX = "dm:";
 const AUTHOR_LOOKUP_BATCH = 5;
 const BOT_IDENTITY_RETRY_MS = 60 * 1000;
+/** How long a looked-up person is trusted, in memory and in Chat state (Google Chat uses 7 days, Slack 8). */
+const PERSON_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/** People kept in memory per instance; the oldest are dropped beyond this. */
+const PERSON_CACHE_MAX = 1000;
+/**
+ * Interim edits a streamed reply may use. Webex allows 10 edits per message,
+ * so this leaves room for the final text (and one spare).
+ */
+const STREAM_INTERIM_EDITS = 8;
+const DEFAULT_STREAM_INTERVAL_MS = 500;
 const DM_MAPPING_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const DM_MAPPING_REFRESH_MS = 24 * 60 * 60 * 1000;
 /**
@@ -70,6 +80,31 @@ const DM_MAPPING_REFRESH_MS = 24 * 60 * 60 * 1000;
  * keyPrefix.
  */
 const dmRoomKey = (personId: string) => `webex:dm-room:${personId}`;
+/**
+ * A chunk of a streamed reply: text, or one of chat's structured chunks, of
+ * which only `markdown_text` carries text. (chat's own StreamChunk type is
+ * newer than the oldest supported chat, 4.15.)
+ */
+export type WebexStreamChunk = string | { type: string; text?: string };
+
+/** The streaming options the adapter reads. */
+export interface WebexStreamOptions {
+  /** First interval between interim edits; it doubles after each. Default 500 ms. */
+  updateIntervalMs?: number;
+  /** Stops reading the stream; what arrived so far is kept. */
+  signal?: AbortSignal;
+}
+
+/** What `getUser` returns; the same shape as chat's UserInfo. */
+export interface WebexUserInfo {
+  userId: string;
+  userName: string;
+  fullName: string;
+  email?: string;
+  isBot: boolean;
+  avatarUrl?: string;
+}
+
 const EMOJI_PLACEHOLDER_REGEX = /\{\{emoji:([a-z0-9_]+)\}\}/gi;
 const HMAC_SHA1_HEX_LENGTH = 40;
 const MAX_WEBEX_PAGE_SIZE = 100;
@@ -117,6 +152,8 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
   private _botUserId?: string;
   private _userName: string;
   private readonly personCache = new Map<string, WebexPerson>();
+  /** When each cached person was looked up, to expire them after PERSON_CACHE_TTL_MS. */
+  private readonly personFetchedAt = new Map<string, number>();
   private readonly roomTypeCache = new Map<string, "direct" | "group">();
   private readonly dmRoomCache = new Map<string, string>();
   /** DM room ID → the person on the other side of the bot. */
@@ -186,7 +223,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
         method: "GET",
       });
       this._botUserId = me.id;
-      this.personCache.set(me.id, me);
+      this.rememberPerson(me);
       this._userName = me.nickName || me.displayName || this._userName;
       this.logger.info("Webex auth completed", {
         botUserId: this._botUserId,
@@ -856,6 +893,80 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
       "webex",
       "Webex bot tokens currently do not support message reactions in this adapter."
     );
+  }
+
+  /**
+   * Streams a reply by posting the first text and editing it as more arrives.
+   * Chat's built-in post+edit fallback edits every 500 ms, but Webex allows
+   * only 10 edits per message, so a reply streaming for more than about five
+   * seconds would end truncated with a ValidationError. Here interim edits
+   * come at a doubling interval and stop after STREAM_INTERIM_EDITS, which
+   * always leaves an edit for the final text.
+   */
+  async stream(
+    threadId: string,
+    textStream: AsyncIterable<WebexStreamChunk>,
+    options?: WebexStreamOptions
+  ): Promise<RawMessage<WebexMessage>> {
+    let text = "";
+    let sent: RawMessage<WebexMessage> | undefined;
+    let shown = "";
+    let interimEdits = 0;
+    let intervalMs = Math.max(
+      options?.updateIntervalMs ?? DEFAULT_STREAM_INTERVAL_MS,
+      1
+    );
+    let lastUpdateAt = 0;
+
+    for await (const chunk of textStream) {
+      if (options?.signal?.aborted) {
+        break;
+      }
+      text +=
+        typeof chunk === "string"
+          ? chunk
+          : chunk.type === "markdown_text"
+            ? (chunk.text ?? "")
+            : "";
+      if (!text.trim()) {
+        continue;
+      }
+      if (!sent) {
+        sent = await this.postMessage(threadId, { markdown: text });
+        shown = text;
+        lastUpdateAt = Date.now();
+        continue;
+      }
+      if (
+        interimEdits < STREAM_INTERIM_EDITS &&
+        text !== shown &&
+        Date.now() - lastUpdateAt >= intervalMs
+      ) {
+        interimEdits++;
+        intervalMs *= 2;
+        lastUpdateAt = Date.now();
+        try {
+          await this.editMessage(sent.threadId || threadId, sent.id, {
+            markdown: text,
+          });
+          shown = text;
+        } catch (error) {
+          // Like Chat's fallback: a failed interim edit only delays the update.
+          this.logger.warn("Webex stream edit failed", { error });
+        }
+      }
+    }
+
+    if (!sent) {
+      // Nothing to show: Webex rejects empty messages.
+      return { id: "", threadId, raw: { id: "", roomId: "" } as WebexMessage };
+    }
+    if (text !== shown) {
+      return this.editMessage(sent.threadId || threadId, sent.id, {
+        markdown: text,
+      });
+    }
+    return sent;
   }
 
   async startTyping(_threadId: string, _status?: string): Promise<void> {
@@ -1779,28 +1890,106 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     }
   }
 
+  /**
+   * A person from this instance's cache, then Chat state, then `GET /people`.
+   * Like Slack's and Google Chat's user caches, lookups are shared through
+   * Chat state for PERSON_CACHE_TTL_MS, so new instances (serverless cold
+   * starts) don't ask Webex again. Failures yield undefined and are retried
+   * next time.
+   */
   private async getPerson(personId: string): Promise<WebexPerson | undefined> {
     const cached = this.personCache.get(personId);
-    if (cached) {
+    const fetchedAt = this.personFetchedAt.get(personId) ?? 0;
+    if (cached && Date.now() - fetchedAt < PERSON_CACHE_TTL_MS) {
       return cached;
     }
 
+    const key = `webex:person:${personId}`;
     try {
-      const person = await this.webexRequest<WebexPerson>(
-        `/people/${encodeURIComponent(personId)}`,
-        {
-          method: "GET",
-        }
-      );
-      this.personCache.set(personId, person);
-      return person;
+      const stored = await this.chat?.getState().get<WebexPerson>(key);
+      if (stored) {
+        this.rememberPerson(stored);
+        return stored;
+      }
     } catch (error) {
-      this.logger.debug("Could not fetch Webex person", {
+      this.logger.debug("Could not read Webex person from Chat state", {
         personId,
         error,
       });
+    }
+
+    let person: WebexPerson;
+    try {
+      person = await this.webexRequest<WebexPerson>(
+        `/people/${encodeURIComponent(personId)}`,
+        { method: "GET" }
+      );
+    } catch (error) {
+      this.logger.debug("Could not fetch Webex person", { personId, error });
       return undefined;
     }
+
+    const { id, displayName, nickName, type, emails, avatar } = person;
+    const kept: WebexPerson = { id, displayName, nickName, type, emails, avatar };
+    this.rememberPerson(kept);
+    try {
+      await this.chat?.getState().set(key, kept, PERSON_CACHE_TTL_MS);
+    } catch (error) {
+      this.logger.debug("Could not store Webex person in Chat state", {
+        personId,
+        error,
+      });
+    }
+    return kept;
+  }
+
+  /** Caches a person in memory, dropping the oldest beyond PERSON_CACHE_MAX. */
+  private rememberPerson(person: WebexPerson): void {
+    this.personCache.delete(person.id);
+    this.personCache.set(person.id, person);
+    this.personFetchedAt.set(person.id, Date.now());
+    for (const oldest of this.personCache.keys()) {
+      if (this.personCache.size <= PERSON_CACHE_MAX) {
+        break;
+      }
+      this.personCache.delete(oldest);
+      this.personFetchedAt.delete(oldest);
+    }
+  }
+
+  /**
+   * Looks up a Webex person, or null if Webex doesn't know them. Note that
+   * `chat.getUser()` can't route Webex person IDs to this adapter; call
+   * `chat.getAdapter("webex").getUser(id)`.
+   */
+  async getUser(userId: string): Promise<WebexUserInfo | null> {
+    const person = await this.getPerson(userId);
+    if (!person) {
+      return null;
+    }
+    const email = person.emails?.[0];
+    const fullName = person.displayName || person.nickName || email || person.id;
+    return {
+      userId: person.id,
+      userName: email ? this.emailToUserName(email) : fullName,
+      fullName,
+      email,
+      isBot: person.type === "bot",
+      avatarUrl: person.avatar,
+    };
+  }
+
+  /**
+   * Restores a file attachment's download after Chat rebuilt the message from
+   * JSON (queue, debounce and burst concurrency strategies keep messages in
+   * Chat state, which drops functions).
+   */
+  rehydrateAttachment(attachment: Attachment): Attachment {
+    if (!attachment.url || attachment.fetchData) {
+      return attachment;
+    }
+    const url = attachment.url;
+    return { ...attachment, fetchData: () => this.downloadFile(url) };
   }
 
   private async buildCreateMessageRequestBody(
@@ -1895,23 +2084,25 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
       url,
       name: fileName,
       mimeType,
-      fetchData: async () => {
-        const response = await fetch(url, {
-          method: "GET",
-          headers: {
-            Authorization: `Bearer ${this.botToken}`,
-          },
-        });
-        if (!response.ok) {
-          throw new NetworkError(
-            "webex",
-            `Failed to fetch attachment: ${response.status}`
-          );
-        }
-        const buffer = Buffer.from(await response.arrayBuffer());
-        return buffer;
-      },
+      fetchData: () => this.downloadFile(url),
     };
+  }
+
+  /** Downloads a Webex file; file URLs need the bot token. */
+  private async downloadFile(url: string): Promise<Buffer> {
+    const response = await fetch(url, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${this.botToken}`,
+      },
+    });
+    if (!response.ok) {
+      throw new NetworkError(
+        "webex",
+        `Failed to fetch attachment: ${response.status}`
+      );
+    }
+    return Buffer.from(await response.arrayBuffer());
   }
 
   private fileNameFromUrl(url: string): string {

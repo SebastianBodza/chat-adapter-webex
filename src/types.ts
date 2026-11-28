@@ -67,6 +67,8 @@ export interface WebexPerson {
   type?: "person" | "bot";
   /** Email addresses associated with the person. */
   emails?: string[];
+  /** URL of the person's avatar image. */
+  avatar?: string;
 }
 
 /** Attachment action payload returned when a user interacts with an Adaptive Card. */

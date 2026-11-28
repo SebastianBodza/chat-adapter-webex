@@ -1,0 +1,41 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { MAX_EDITS_PER_MESSAGE } from "./fake-webex-api";
+import { ALICE, BOT, createHarness } from "./harness";
+
+const ROOM = "room-engineering";
+
+/** Yields `count` words, one every `delayMs`, like an LLM token stream. */
+async function* words(count: number, delayMs: number): AsyncIterable<string> {
+  for (let index = 0; index < count; index++) {
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    yield `word${index} `;
+  }
+}
+
+describe("streamed replies", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("finishes a long stream with the full text within Webex's 10-edit limit", async () => {
+    // A short update interval stands in for a long LLM answer at the default 500 ms.
+    const h = createHarness({ chat: { streamingUpdateIntervalMs: 5 } });
+    h.api.addRoom({ id: ROOM, type: "group", title: "Engineering" });
+    const errors: unknown[] = [];
+    h.chat.onNewMention(async (thread) => {
+      try {
+        await thread.post(words(60, 3));
+      } catch (error) {
+        errors.push(error);
+      }
+    });
+
+    await h.deliverMessage({ roomId: ROOM, personId: ALICE.id, text: "explain", mentionedPeople: [BOT.id] });
+
+    expect(errors).toEqual([]);
+    const [reply] = h.api.botMessages();
+    const expected = Array.from({ length: 60 }, (_, index) => `word${index}`).join(" ");
+    expect((reply?.markdown ?? reply?.text ?? "").trim()).toBe(expected);
+    expect(reply?.editCount ?? 0).toBeLessThanOrEqual(MAX_EDITS_PER_MESSAGE);
+  });
+});

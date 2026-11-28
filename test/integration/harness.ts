@@ -1,4 +1,4 @@
-import { Chat, type Logger, type StateAdapter } from "chat";
+import { Chat, type ChatConfig, type Logger, type StateAdapter } from "chat";
 import { vi } from "vitest";
 import { createWebexAdapter, type WebexAdapter, type WebexAdapterConfig } from "../../src/index";
 import type { WebexAttachmentAction, WebexPerson } from "../../src/types";
@@ -57,6 +57,8 @@ export interface HarnessOptions {
   /** Skip passing `botUserId` so the adapter resolves it via `/people/me`. */
   discoverBotIdentity?: boolean;
   state?: StateAdapter;
+  /** Extra Chat options, such as `streamingUpdateIntervalMs`. */
+  chat?: Partial<ChatConfig>;
 }
 
 export type Harness = ReturnType<typeof createHarness>;
@@ -92,6 +94,7 @@ export function createHarness(options: HarnessOptions = {}) {
     adapters: { webex: adapter },
     state,
     logger: "silent",
+    ...options.chat,
   });
 
   const tracker = createWaitUntilTracker();

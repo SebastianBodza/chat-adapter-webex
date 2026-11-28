@@ -76,6 +76,9 @@ bot.onNewMention(async (thread, message) => {
 - Modals (form cards with submit/close actions)
 - File uploads (single file per message)
 - Thread support (parentId-based threading)
+- Streaming replies within Webex's 10-edit limit
+- `getUser(personId)` (call it on the adapter: `chat.getUser()` can't route Webex IDs)
+- Attachments survive Chat's `queue` / `debounce` / `burst` concurrency strategies
 - Webhook signature verification (HMAC-SHA1)
 
 ### Direct messages
