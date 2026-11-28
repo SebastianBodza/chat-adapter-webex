@@ -58,7 +58,7 @@ export interface HarnessOptions {
   discoverBotIdentity?: boolean;
   state?: StateAdapter;
   /** Extra Chat options, such as `streamingUpdateIntervalMs`. */
-  chat?: Partial<ChatConfig>;
+  chat?: Partial<Omit<ChatConfig, "adapters" | "state" | "logger">>;
 }
 
 export type Harness = ReturnType<typeof createHarness>;
@@ -91,10 +91,10 @@ export function createHarness(options: HarnessOptions = {}) {
   const state = options.state ?? createInMemoryStateAdapter();
   const chat = new Chat({
     userName: "helper",
+    ...options.chat,
     adapters: { webex: adapter },
     state,
     logger: "silent",
-    ...options.chat,
   });
 
   const tracker = createWaitUntilTracker();
