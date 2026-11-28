@@ -63,6 +63,13 @@ const AUTHOR_LOOKUP_BATCH = 5;
 const BOT_IDENTITY_RETRY_MS = 60 * 1000;
 const DM_MAPPING_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const DM_MAPPING_REFRESH_MS = 24 * 60 * 60 * 1000;
+/**
+ * The Chat state key for a person's DM room. Like Chat's own keys (dedupe,
+ * locks, subscriptions) and other adapters' keys, it isn't scoped to the bot:
+ * bots that share a state store separate their keys with the state adapter's
+ * keyPrefix.
+ */
+const dmRoomKey = (personId: string) => `webex:dm-room:${personId}`;
 const EMOJI_PLACEHOLDER_REGEX = /\{\{emoji:([a-z0-9_]+)\}\}/gi;
 const HMAC_SHA1_HEX_LENGTH = 40;
 const MAX_WEBEX_PAGE_SIZE = 100;
@@ -185,12 +192,6 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
         botUserId: this._botUserId,
         userName: this._userName,
       });
-      // DM rooms learned before the bot knew its ID had no state key yet.
-      for (const [personId, roomId] of this.dmRoomCache) {
-        if (!this.dmRoomPersisted.has(personId)) {
-          await this.setDmRoom(personId, roomId);
-        }
-      }
     } catch (error) {
       this.logger.warn("Could not fetch Webex bot identity", { error });
     }
@@ -1581,8 +1582,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     this.dmRoomCache.set(personId, roomId);
     this.dmPersonCache.set(roomId, personId);
     this.roomTypeCache.set(roomId, "direct");
-    const key = this.dmRoomKey(personId);
-    if (!this.chat || !key) {
+    if (!this.chat) {
       return;
     }
 
@@ -1598,7 +1598,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     try {
       await this.chat
         .getState()
-        .set(key, roomId, DM_MAPPING_TTL_MS);
+        .set(dmRoomKey(personId), roomId, DM_MAPPING_TTL_MS);
       this.dmRoomPersisted.set(personId, { roomId, at: now });
     } catch (error) {
       this.logger.warn("Could not store Webex DM room in Chat state", {
@@ -1606,17 +1606,6 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
         error,
       });
     }
-  }
-
-  /**
-   * The Chat state key for a person's DM room. DM rooms belong to one bot, so
-   * the key names the bot too: bots sharing a state store must not read each
-   * other's rooms. Without the bot's ID there is no safe key.
-   */
-  private dmRoomKey(personId: string): string | undefined {
-    return this._botUserId
-      ? `webex:dm-room:${this._botUserId}:${personId}`
-      : undefined;
   }
 
   /**
@@ -1633,9 +1622,9 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
       return cached;
     }
 
-    const key = this.dmRoomKey(personId);
-    const fromState =
-      this.chat && key ? await this.chat.getState().get<string>(key) : null;
+    const fromState = this.chat
+      ? await this.chat.getState().get<string>(dmRoomKey(personId))
+      : null;
     if (fromState) {
       this.dmRoomCache.set(personId, fromState);
       this.dmPersonCache.set(fromState, personId);

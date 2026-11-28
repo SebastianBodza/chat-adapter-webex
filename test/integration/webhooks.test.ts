@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
 import type { Message, Thread } from "chat";
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from "vitest";
-import { ALICE, BOB, BOT, createHarness, type Harness, WEBHOOK_SECRET } from "./harness";
+import { ALICE, BOT, createHarness, type Harness, WEBHOOK_SECRET } from "./harness";
 
 const ROOM = "room-engineering";
 
@@ -308,20 +308,6 @@ describe("webhook ingress", () => {
         expect(identityRequests()).toBe(2);
         expect(degraded.adapter.botUserId).toBe(BOT.id);
         expect(seen).toEqual([{ text: "real", threadId: await degraded.adapter.openDM(ALICE.id) }]);
-      });
-
-      it("stores DM rooms it learned before it knew its identity once it does", async () => {
-        degraded.api.failNext({ method: "GET", path: "/people/me" }, 500);
-        await degraded.init();
-        await degraded.adapter.postMessage(await degraded.adapter.openDM(BOB.id), "Your build finished");
-        const bobRoom = degraded.api.directRoomFor(BOB.id)?.id;
-        expect(bobRoom).toBeDefined();
-
-        now.mockReturnValue(start + MINUTE + 1);
-        await degraded.deliverMessage({ roomId: "direct-alice", personId: ALICE.id, text: "hi" });
-
-        expect(degraded.adapter.botUserId).toBe(BOT.id);
-        expect(await degraded.state.get(`webex:dm-room:${BOT.id}:${BOB.id}`)).toBe(bobRoom);
       });
 
       it("asks again at most once a minute while /people/me keeps failing", async () => {

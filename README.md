@@ -82,7 +82,7 @@ bot.onNewMention(async (thread, message) => {
 
 A 1:1 conversation has one thread ID: the one `openDM(personId)` returns. Incoming DMs, card actions and modals in a DM, and the bot's own DM messages all use it, so thread state and subscriptions set on an `openDM()` thread apply to the person's replies. The `chat` SDK sends DMs to `onDirectMessage` handlers when you register any, even in a subscribed thread; otherwise they arrive as `onSubscribedMessage` or `onNewMention`.
 
-Webex needs the DM's room ID for edits and history. The adapter stores it in Chat state for every instance to read (`webex:dm-room:<botId>:<personId>`, kept for 30 days after the DM was last active), and asks Webex for it when the entry is missing. Bots can share one state store.
+Webex needs the DM's room ID for edits and history. The adapter stores it in Chat state for every instance to read (`webex:dm-room:<personId>`, kept for 30 days after the DM was last active), and asks Webex for it when the entry is missing. As with Chat's own keys, if several bots share one state store, give each its own `keyPrefix`.
 
 ### Errors
 
