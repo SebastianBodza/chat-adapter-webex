@@ -1127,7 +1127,10 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
 
   /**
    * A DM has no Webex threads: the whole conversation is the one thread that
-   * openDM() names, rooted at its oldest message.
+   * openDM() names, rooted at its oldest message. Listed by a room-based
+   * channel ID, the person comes from the cache or the messages; a DM where
+   * only the bot has written, on an instance that hasn't seen it, keeps its
+   * room-based thread ID.
    */
   private async listDmThread(
     roomId: string,
@@ -1388,13 +1391,11 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
    */
   private async threadIdForMessage(
     message: WebexMessage,
-    counterpartId?: string
+    counterpartId: string | undefined
   ): Promise<string> {
     if (this.isDirectRoom(message)) {
       const personId =
-        this.otherPerson(counterpartId) ??
-        this.otherPerson(message.personId) ??
-        this.dmPersonCache.get(message.roomId);
+        this.otherPerson(counterpartId) ?? this.dmPersonCache.get(message.roomId);
       if (personId) {
         await this.setDmRoom(personId, message.roomId);
         return this.dmThreadId(personId);
@@ -1403,7 +1404,12 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     return this.threadIdForMessageSync(message);
   }
 
-  /** Like threadIdForMessage, from what the adapter has cached (no state or API reads). */
+  /**
+   * Like threadIdForMessage, from what the adapter has cached (no state or API
+   * reads). A message the bot wrote names nobody else, so on an instance that
+   * hasn't seen this DM yet it falls back to the room-based ID, which still
+   * works for posting, editing and history.
+   */
   private threadIdForMessageSync(message: WebexMessage): string {
     if (this.isDirectRoom(message)) {
       const personId =
@@ -1422,9 +1428,16 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     return (message.roomType || this.roomTypeCache.get(message.roomId)) === "direct";
   }
 
-  /** `personId` unless it is missing or the bot itself. */
+  /**
+   * `personId` unless it is missing or the bot itself. Until the bot knows its
+   * own ID it can't tell the two apart, so it names nobody: a DM then keeps its
+   * room-based thread ID instead of being filed, and its room stored, under
+   * the bot's own ID.
+   */
   private otherPerson(personId?: string): string | undefined {
-    return personId && personId !== this._botUserId ? personId : undefined;
+    return personId && this._botUserId && personId !== this._botUserId
+      ? personId
+      : undefined;
   }
 
   private dmThreadId(personId: string): string {

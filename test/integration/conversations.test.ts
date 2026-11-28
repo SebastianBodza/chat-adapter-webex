@@ -225,6 +225,31 @@ describe("conversations end to end", () => {
       expect(subscribed[0]?.thread.id).toBe(dm.id);
     });
 
+    // The Chat SDK sends every DM to onDirectMessage handlers before it checks
+    // subscriptions, so there the shared ID shows up as shared thread state.
+    it("shares thread state between an opened DM and the reply onDirectMessage receives", async () => {
+      await h.init();
+      const received: Array<{ state: unknown; subscribed: boolean; threadId: string }> = [];
+      const subscribed: Message[] = [];
+      h.chat.onDirectMessage(async (thread) => {
+        received.push({ threadId: thread.id, state: await thread.state, subscribed: await thread.isSubscribed() });
+      });
+      h.chat.onSubscribedMessage(async (_thread, message) => {
+        subscribed.push(message);
+      });
+
+      const dm = h.chat.thread(await h.adapter.openDM(BOB.id));
+      await dm.subscribe();
+      await dm.setState({ step: "asked" });
+      await dm.post("Reply here when you're ready");
+      const roomId = h.api.directRoomFor(BOB.id)?.id as string;
+
+      await h.deliverMessage({ roomId, personId: BOB.id, text: "ready!" });
+
+      expect(received).toEqual([{ threadId: dm.id, state: { step: "asked" }, subscribed: true }]);
+      expect(subscribed).toEqual([]);
+    });
+
     it("puts a card action from a DM on the DM's thread", async () => {
       await h.init();
       const actions: ActionEvent[] = [];
@@ -255,6 +280,32 @@ describe("conversations end to end", () => {
       ]);
     });
 
+    it("puts a card action from a DM on the DM's thread in a fresh instance with no stored room", async () => {
+      vi.unstubAllGlobals();
+      const fresh = createHarness();
+      fresh.api.addRoom({ id: "direct-bob", type: "direct" });
+      const card = fresh.api.addMessage({
+        roomId: "direct-bob",
+        personId: BOT.id,
+        text: "Deploy?",
+        attachments: [
+          {
+            contentType: "application/vnd.microsoft.card.adaptive",
+            content: { type: "AdaptiveCard", actions: [{ type: "Action.Submit", title: "Ack", data: { actionId: "ack" } }] },
+          },
+        ],
+      });
+      const actions: ActionEvent[] = [];
+      fresh.chat.onAction("ack", async (event) => {
+        actions.push(event);
+      });
+
+      await fresh.deliverAction({ messageId: card.id, roomId: card.roomId, personId: BOB.id, inputs: { actionId: "ack" } });
+
+      expect(actions[0]?.threadId).toBe(await fresh.adapter.openDM(BOB.id));
+      expect(await fresh.state.get(`webex:dm-room:${BOB.id}`)).toBe("direct-bob");
+    });
+
     it("names the bot's own DM messages by person once it knows the room", async () => {
       await h.init();
       const threadId = await h.adapter.openDM(BOB.id);
@@ -264,6 +315,45 @@ describe("conversations end to end", () => {
       const parsed = h.adapter.parseMessage(own);
       expect(parsed.threadId).toBe(threadId);
       expect(parsed.author).toMatchObject({ isMe: true, isBot: true });
+    });
+
+    // Webex messages carry no recipient, so a bot-only DM can't be named by
+    // person until this instance sees the DM. The room-based ID still works.
+    it("keeps the room-based ID for a bot-only DM on an instance that hasn't seen it", async () => {
+      h.api.addRoom({ id: "direct-bob", type: "direct" });
+      const own = h.api.addMessage({ roomId: "direct-bob", personId: BOT.id, text: "ping" });
+      const legacy = h.adapter.encodeThreadId({ roomId: "direct-bob", rootMessageId: "root" });
+
+      expect(h.adapter.parseMessage(own).threadId).toBe(legacy);
+      const { threads } = await h.adapter.listThreads(h.adapter.channelIdFromThreadId(legacy));
+      expect(threads.map((thread) => thread.id)).toEqual([legacy]);
+      await h.adapter.postMessage(legacy, "still reaches Bob");
+      expect(h.api.botMessages().map((message) => message.roomId)).toEqual(["direct-bob", "direct-bob"]);
+
+      // Once Bob writes, the instance knows the room and names it by person.
+      await h.deliverMessage({ roomId: "direct-bob", personId: BOB.id, text: "pong" });
+      expect(h.adapter.parseMessage(own).threadId).toBe(await h.adapter.openDM(BOB.id));
+    });
+
+    it("doesn't file DMs under the bot while it doesn't know its own ID", async () => {
+      vi.unstubAllGlobals();
+      h = createHarness({ discoverBotIdentity: true });
+      h.api.failNext({ method: "GET", path: "/people/me" }, 500);
+      h.api.addRoom({ id: "direct-alice", type: "direct" });
+      const threads: string[] = [];
+      h.chat.onNewMention(async (thread) => {
+        threads.push(thread.id);
+      });
+      await h.init();
+
+      // Webex also sends webhooks for the bot's own messages.
+      await h.deliverMessage({ roomId: "direct-alice", personId: BOT.id, text: "from the bot" });
+      await h.deliverMessage({ roomId: "direct-alice", personId: ALICE.id, text: "from Alice" });
+
+      const legacy = h.adapter.encodeThreadId({ roomId: "direct-alice", rootMessageId: "root" });
+      expect(threads).toEqual([legacy, legacy]);
+      expect(await h.state.get(`webex:dm-room:${BOT.id}`)).toBeNull();
+      expect(await h.state.get(`webex:dm-room:${ALICE.id}`)).toBeNull();
     });
 
     it("still handles an incoming DM when Chat state rejects the room mapping, and retries the write", async () => {

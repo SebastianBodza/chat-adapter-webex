@@ -78,6 +78,12 @@ bot.onNewMention(async (thread, message) => {
 - Thread support (parentId-based threading)
 - Webhook signature verification (HMAC-SHA1)
 
+### Direct messages
+
+A 1:1 conversation has one thread ID: the one `openDM(personId)` returns. Incoming DMs, card actions and modals in a DM, and the bot's own DM messages all use it, so thread state and subscriptions set on an `openDM()` thread apply to the person's replies. The `chat` SDK sends DMs to `onDirectMessage` handlers when you register any, even in a subscribed thread; otherwise they arrive as `onSubscribedMessage` or `onNewMention`.
+
+Webex needs the DM's room ID for edits and history, so the adapter stores it in Chat state (`webex:dm-room:<personId>`, kept for 30 days after the DM was last active) for every instance to read. DM thread IDs name the person, not the bot, so if several bots share one state store, give each its own `keyPrefix`.
+
 ### Errors
 
 Webex API and validation failures throw the adapter's error classes, exported from this package: `ValidationError`, `AuthenticationError`, `PermissionError`, `ResourceNotFoundError`, `AdapterRateLimitError` (with `retryAfter`) and `NetworkError`. They extend `AdapterError` and carry the same `name` and `code` values as the classes in `@chat-adapter/shared`. Branch on `error.code` (for example `"RATE_LIMITED"`) if you mix adapters. Unsupported features (`addReaction`, `removeReaction`) throw `chat`'s `NotImplementedError` instead.
