@@ -7,7 +7,8 @@
  * Behaviour mirrors the real API where it matters for the adapter:
  * - `GET /messages` lists newest-first and pages with `beforeMessage`.
  * - Bots listing a group space without `mentionedPeople=me` get a 403.
- * - `POST /messages` with `toPersonId` creates (or reuses) a direct room.
+ * - `POST /messages` with `toPersonId` creates (or reuses) a direct room;
+ *   `GET /messages/direct` and `GET /memberships` find it and its members.
  * - Messages accept either JSON or multipart (`files`) bodies.
  * - Edits follow what the real API does (verified against webexapis.com in
  *   November 2026, see issues #8 and #9): `roomId` + `text`/`markdown` are
@@ -275,7 +276,14 @@ export class FakeWebexApi {
       return action ? json(action) : webexError(404, "Attachment action not found");
     }
 
+    if (segments[0] === "memberships" && method === "GET" && segments.length === 1) {
+      return this.listMemberships(query);
+    }
+
     if (segments[0] === "messages") {
+      if (segments.length === 2 && segments[1] === "direct" && method === "GET") {
+        return this.listDirectMessages(query);
+      }
       if (segments.length === 1 && method === "GET") {
         return this.listMessages(query);
       }
@@ -301,6 +309,49 @@ export class FakeWebexApi {
     }
 
     return webexError(404, `No fake route for ${method} ${path}`);
+  }
+
+  /**
+   * `GET /messages/direct?personId=`: the bot's 1:1 messages with a person,
+   * newest first. Real Webex answers 404 "Failed to get one on one
+   * conversation" when there is no such DM (verified November 2026).
+   */
+  private listDirectMessages(query: URLSearchParams): Response {
+    const personId = query.get("personId");
+    const room = personId ? this.directRoomFor(personId) : undefined;
+    if (!room) {
+      return webexError(404, "Failed to get one on one conversation");
+    }
+    const max = Math.min(Number(query.get("max") || 50), 100);
+    const items = [...this.messages.values()]
+      .filter((message) => message.roomId === room.id)
+      .reverse()
+      .slice(0, max)
+      .map((message) => this.publicMessage(message));
+    return json({ items });
+  }
+
+  /**
+   * `GET /memberships?roomId=`: the bot plus everyone who wrote in the room. A
+   * direct room named `direct-<personId>` also has that person as a member,
+   * even before they wrote.
+   */
+  private listMemberships(query: URLSearchParams): Response {
+    const room = this.rooms.get(query.get("roomId") ?? "");
+    if (!room) {
+      return webexError(404, "Room not found");
+    }
+    const members = new Set([this.bot.id]);
+    const named = room.id.startsWith("direct-") ? room.id.slice("direct-".length) : undefined;
+    if (named && this.people.has(named)) {
+      members.add(named);
+    }
+    for (const message of this.messages.values()) {
+      if (message.roomId === room.id && message.personId) {
+        members.add(message.personId);
+      }
+    }
+    return json({ items: [...members].map((personId) => ({ roomId: room.id, personId })) });
   }
 
   private listMessages(query: URLSearchParams): Response {

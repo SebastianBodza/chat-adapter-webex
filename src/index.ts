@@ -1163,9 +1163,8 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
   /**
    * A DM has no Webex threads: the whole conversation is the one thread that
    * openDM() names, rooted at its oldest message. Listed by a room-based
-   * channel ID, the person comes from the cache or the messages; a DM where
-   * only the bot has written, on an instance that hasn't seen it, keeps its
-   * room-based thread ID.
+   * channel ID, the person comes from the messages, or from the room's
+   * memberships when only the bot has written.
    */
   private async listDmThread(
     roomId: string,
@@ -1180,8 +1179,8 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
 
     const personId = roomId.startsWith(DM_ROOM_PREFIX)
       ? roomId.slice(DM_ROOM_PREFIX.length)
-      : this.dmPersonCache.get(resolvedRoomId) ??
-        newestFirst.map((message) => this.otherPerson(message.personId)).find(Boolean);
+      : newestFirst.map((message) => this.otherPerson(message.personId)).find(Boolean) ??
+        (await this.dmPersonForRoom(resolvedRoomId));
     if (personId) {
       // The returned dm: thread needs the room for history and edits.
       await this.setDmRoom(personId, resolvedRoomId);
@@ -1434,7 +1433,8 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
   ): Promise<string> {
     if (this.isDirectRoom(message)) {
       const personId =
-        this.otherPerson(counterpartId) ?? this.dmPersonCache.get(message.roomId);
+        this.otherPerson(counterpartId) ??
+        (await this.dmPersonForRoom(message.roomId));
       if (personId) {
         await this.setDmRoom(personId, message.roomId);
         return this.dmThreadId(personId);
@@ -1552,7 +1552,8 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     }
 
     const personId = roomId.slice(DM_ROOM_PREFIX.length);
-    const mappedRoomId = await this.getDmRoom(personId);
+    // Posting goes by toPersonId, so it never needs to ask Webex for the room.
+    const mappedRoomId = await this.getDmRoom(personId, { askWebex: false });
     return { type: "dm", personId, roomId: mappedRoomId ?? undefined };
   }
 
@@ -1575,7 +1576,8 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     this.dmRoomCache.set(personId, roomId);
     this.dmPersonCache.set(roomId, personId);
     this.roomTypeCache.set(roomId, "direct");
-    if (!this.chat) {
+    const key = this.dmRoomKey(personId);
+    if (!this.chat || !key) {
       return;
     }
 
@@ -1591,7 +1593,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     try {
       await this.chat
         .getState()
-        .set(`webex:dm-room:${personId}`, roomId, DM_MAPPING_TTL_MS);
+        .set(key, roomId, DM_MAPPING_TTL_MS);
       this.dmRoomPersisted.set(personId, { roomId, at: now });
     } catch (error) {
       this.logger.warn("Could not store Webex DM room in Chat state", {
@@ -1601,19 +1603,34 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     }
   }
 
-  private async getDmRoom(personId: string): Promise<string | null> {
+  /**
+   * The Chat state key for a person's DM room. DM rooms belong to one bot, so
+   * the key names the bot too: bots sharing a state store must not read each
+   * other's rooms. Without the bot's ID there is no safe key.
+   */
+  private dmRoomKey(personId: string): string | undefined {
+    return this._botUserId
+      ? `webex:dm-room:${this._botUserId}:${personId}`
+      : undefined;
+  }
+
+  /**
+   * A person's DM room: from this instance's cache, then Chat state, then
+   * (unless `askWebex` is false) Webex itself, which knows it even when the
+   * state entry expired or was never written. Null when there is no DM yet.
+   */
+  private async getDmRoom(
+    personId: string,
+    { askWebex = true }: { askWebex?: boolean } = {}
+  ): Promise<string | null> {
     const cached = this.dmRoomCache.get(personId);
     if (cached) {
       return cached;
     }
 
-    if (!this.chat) {
-      return null;
-    }
-
-    const fromState = await this.chat
-      .getState()
-      .get<string>(`webex:dm-room:${personId}`);
+    const key = this.dmRoomKey(personId);
+    const fromState =
+      this.chat && key ? await this.chat.getState().get<string>(key) : null;
     if (fromState) {
       this.dmRoomCache.set(personId, fromState);
       this.dmPersonCache.set(fromState, personId);
@@ -1621,7 +1638,58 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
       return fromState;
     }
 
-    return null;
+    if (!askWebex) {
+      return null;
+    }
+    const fromWebex = await this.lookUpDmRoom(personId);
+    if (fromWebex) {
+      await this.setDmRoom(personId, fromWebex);
+    }
+    return fromWebex;
+  }
+
+  /** Asks Webex for the bot's 1:1 room with a person; null if they have none. */
+  private async lookUpDmRoom(personId: string): Promise<string | null> {
+    try {
+      const response = await this.webexRequest<WebexListMessagesResponse>(
+        `/messages/direct?personId=${encodeURIComponent(personId)}&max=1`,
+        { method: "GET" }
+      );
+      return response.items?.[0]?.roomId ?? null;
+    } catch (error) {
+      // Webex answers 404 "Failed to get one on one conversation" without a DM.
+      if (error instanceof ResourceNotFoundError) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * The person in a DM room, from the cache or else the room's memberships:
+   * the member who isn't the bot. For a DM where only the bot has written,
+   * no message names that person. A failed lookup is logged and yields
+   * undefined, so the caller falls back to the room-based thread ID.
+   */
+  private async dmPersonForRoom(roomId: string): Promise<string | undefined> {
+    const cached = this.dmPersonCache.get(roomId);
+    if (cached || !this._botUserId) {
+      return cached;
+    }
+    try {
+      const memberships = await this.webexRequest<{
+        items?: Array<{ personId?: string }>;
+      }>(`/memberships?roomId=${encodeURIComponent(roomId)}`, { method: "GET" });
+      return memberships.items
+        ?.map((membership) => this.otherPerson(membership.personId))
+        .find(Boolean);
+    } catch (error) {
+      this.logger.warn("Could not look up the person in a Webex DM room", {
+        roomId,
+        error,
+      });
+      return undefined;
+    }
   }
 
   private async listRoomMessagesPage(

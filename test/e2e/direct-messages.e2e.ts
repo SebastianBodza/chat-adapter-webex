@@ -2,7 +2,11 @@
  * 1:1 conversations: a person writing to the bot, the bot opening a DM, and
  * editing / reading DM messages (Webex needs the DM's room ID for both).
  */
+import { createWebexAdapter } from "@bitbasti/chat-adapter-webex";
+import { createMemoryState } from "@chat-adapter/state-memory";
+import { Chat } from "chat";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { readEnv } from "./env";
 import { type LiveBot, startLiveBot, tag } from "./live-bot";
 import { eventually, type WebexMessageInfo } from "./webex-rest";
 
@@ -91,5 +95,23 @@ describe("direct messages", () => {
 
     const info = await bot.adapter.fetchThread(threadId);
     expect(info).toMatchObject({ id: threadId, isDM: true });
+  });
+
+  it("finds the DM on an instance with empty state (#30, #31)", async () => {
+    const t = tag();
+    const sent = await bot.adapter.postMessage(await bot.adapter.openDM(bot.ctx.user.id), `fresh instance ${t}`);
+
+    // A second deployment with its own, empty state: it only has Webex to ask.
+    const adapter = createWebexAdapter({ botToken: readEnv().botToken });
+    const chat = new Chat({ userName: "e2e-fresh", adapters: { webex: adapter }, state: createMemoryState(), logger: "silent" });
+    await chat.initialize();
+    const threadId = await adapter.openDM(bot.ctx.user.id);
+    const page = await adapter.fetchMessages(threadId, { limit: 10 });
+    expect(page.messages.map((message) => message.id)).toContain(sent.id);
+
+    const roomId = (await directMessages())[0]?.roomId as string;
+    const roomChannel = adapter.channelIdFromThreadId(adapter.encodeThreadId({ roomId, rootMessageId: "root" }));
+    const { threads } = await adapter.listThreads(roomChannel);
+    expect(threads[0]?.id).toBe(threadId);
   });
 });

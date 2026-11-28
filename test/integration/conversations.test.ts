@@ -174,7 +174,7 @@ describe("conversations end to end", () => {
       expect(room).toBeDefined();
 
       // The person→room mapping is persisted in Chat state for other instances.
-      expect(await h.state.get(`webex:dm-room:${BOB.id}`)).toBe(room?.id);
+      expect(await h.state.get(`webex:dm-room:${BOT.id}:${BOB.id}`)).toBe(room?.id);
 
       h.api.addMessage({ roomId: room?.id as string, personId: BOB.id, text: "thanks!" });
       const history = await h.adapter.fetchMessages(threadId);
@@ -199,7 +199,7 @@ describe("conversations end to end", () => {
       expect(mentions[0]?.id).toBe(await h.adapter.openDM(ALICE.id));
       expect(h.adapter.isDM(mentions[0]?.id ?? "")).toBe(true);
       // The incoming DM taught the adapter Alice's room, for every instance.
-      expect(await h.state.get(`webex:dm-room:${ALICE.id}`)).toBe("direct-alice");
+      expect(await h.state.get(`webex:dm-room:${BOT.id}:${ALICE.id}`)).toBe("direct-alice");
     });
 
     it("delivers a reply to a DM the bot opened and subscribed to as a subscribed message", async () => {
@@ -303,7 +303,7 @@ describe("conversations end to end", () => {
       await fresh.deliverAction({ messageId: card.id, roomId: card.roomId, personId: BOB.id, inputs: { actionId: "ack" } });
 
       expect(actions[0]?.threadId).toBe(await fresh.adapter.openDM(BOB.id));
-      expect(await fresh.state.get(`webex:dm-room:${BOB.id}`)).toBe("direct-bob");
+      expect(await fresh.state.get(`webex:dm-room:${BOT.id}:${BOB.id}`)).toBe("direct-bob");
     });
 
     it("names the bot's own DM messages by person once it knows the room", async () => {
@@ -352,8 +352,8 @@ describe("conversations end to end", () => {
 
       const legacy = h.adapter.encodeThreadId({ roomId: "direct-alice", rootMessageId: "root" });
       expect(threads).toEqual([legacy, legacy]);
-      expect(await h.state.get(`webex:dm-room:${BOT.id}`)).toBeNull();
-      expect(await h.state.get(`webex:dm-room:${ALICE.id}`)).toBeNull();
+      expect(await h.state.get(`webex:dm-room:${BOT.id}:${BOT.id}`)).toBeNull();
+      expect(await h.state.get(`webex:dm-room:${BOT.id}:${ALICE.id}`)).toBeNull();
     });
 
     it("still handles an incoming DM when Chat state rejects the room mapping, and retries the write", async () => {
@@ -390,8 +390,8 @@ describe("conversations end to end", () => {
       await h.deliverMessage({ roomId: "direct-alice", personId: ALICE.id, text: "second" });
 
       expect(received).toEqual(["first", "second"]);
-      expect(writes).toEqual([`webex:dm-room:${ALICE.id}`, `webex:dm-room:${ALICE.id}`]);
-      expect(await h.state.get(`webex:dm-room:${ALICE.id}`)).toBe("direct-alice");
+      expect(writes).toEqual([`webex:dm-room:${BOT.id}:${ALICE.id}`, `webex:dm-room:${BOT.id}:${ALICE.id}`]);
+      expect(await h.state.get(`webex:dm-room:${BOT.id}:${ALICE.id}`)).toBe("direct-alice");
       expect(h.logger.entries.filter((entry) => entry.level === "warn").map((entry) => entry.message)).toContain(
         "Could not store Webex DM room in Chat state"
       );
@@ -400,7 +400,7 @@ describe("conversations end to end", () => {
     it("refreshes the stored DM room once a day for an active DM", async () => {
       h.api.addRoom({ id: "direct-alice", type: "direct" });
       const set = vi.spyOn(h.state, "set");
-      const dmRoomWrites = () => set.mock.calls.filter(([key]) => key === `webex:dm-room:${ALICE.id}`).length;
+      const dmRoomWrites = () => set.mock.calls.filter(([key]) => key === `webex:dm-room:${BOT.id}:${ALICE.id}`).length;
       const start = Date.now();
       const now = vi.spyOn(Date, "now").mockReturnValue(start);
 
@@ -479,6 +479,42 @@ describe("conversations end to end", () => {
 
       const history = await second.adapter.fetchMessages(await second.adapter.openDM(BOB.id));
       expect(history.messages.map((message) => message.text)).toEqual(["from another instance"]);
+    });
+
+    describe("without the DM room in Chat state", () => {
+      const aliceRoom = `direct-${ALICE.id}`;
+
+      beforeEach(() => {
+        h.api.addRoom({ id: aliceRoom, type: "direct" });
+      });
+
+      it("asks Webex for a person's DM room", async () => {
+        h.api.addMessage({ roomId: aliceRoom, personId: ALICE.id, text: "hi" });
+        await h.init();
+
+        const history = await h.adapter.fetchMessages(await h.adapter.openDM(ALICE.id));
+        expect(history.messages.map((message) => message.text)).toEqual(["hi"]);
+      });
+
+      it("doesn't use a DM room another bot stored in the same state", async () => {
+        h.api.addMessage({ roomId: aliceRoom, personId: ALICE.id, text: "hi" });
+        await h.init();
+        await h.state.set(`webex:dm-room:${ALICE.id}`, "another-bots-dm-room");
+
+        const history = await h.adapter.fetchMessages(await h.adapter.openDM(ALICE.id));
+        expect(history.messages.map((message) => message.text)).toEqual(["hi"]);
+      });
+
+      it("names a DM where only the bot has written by its person", async () => {
+        h.api.addMessage({ roomId: aliceRoom, personId: BOT.id, text: "Your build finished" });
+        await h.init();
+
+        const channelId = h.adapter.channelIdFromThreadId(
+          h.adapter.encodeThreadId({ roomId: aliceRoom, rootMessageId: "root" })
+        );
+        const { threads } = await h.adapter.listThreads(channelId);
+        expect(threads[0]?.id).toBe(await h.adapter.openDM(ALICE.id));
+      });
     });
   });
 
