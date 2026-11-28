@@ -1,6 +1,6 @@
 import { ValidationError } from "../../src/index";
 import { createInMemoryStateAdapter } from "../../src/test-utils";
-import { type ActionEvent, Actions, Button, Card, CardText, type Message, paragraph, root, strong, text, type Thread } from "chat";
+import { type ActionEvent, Actions, Button, Card, CardText, Chat, type Message, paragraph, root, strong, text, type Thread } from "chat";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { StoredMessage } from "./fake-webex-api";
 import { adaptiveCardOf, ALICE, BOB, BOT, BOT_TOKEN, createHarness, type Harness, submitDataOf } from "./harness";
@@ -202,7 +202,12 @@ describe("conversations end to end", () => {
       expect(await h.state.get(`webex:dm-room:${BOT.id}:${ALICE.id}`)).toBe("direct-alice");
     });
 
-    it("delivers a reply to a DM the bot opened and subscribed to as a subscribed message", async () => {
+    // chat.thread() and onDirectMessage() are newer than the oldest chat this
+    // package supports (4.15), whose compat run skips these two tests.
+    const hasThreadApi = typeof (Chat.prototype as Partial<Chat>).thread === "function";
+    const hasDirectMessageApi = typeof (Chat.prototype as Partial<Chat>).onDirectMessage === "function";
+
+    it.skipIf(!hasThreadApi)("delivers a reply to a DM the bot opened and subscribed to as a subscribed message", async () => {
       await h.init();
       const subscribed: Array<{ message: Message; thread: Thread }> = [];
       const mentions: Message[] = [];
@@ -227,7 +232,7 @@ describe("conversations end to end", () => {
 
     // The Chat SDK sends every DM to onDirectMessage handlers before it checks
     // subscriptions, so there the shared ID shows up as shared thread state.
-    it("shares thread state between an opened DM and the reply onDirectMessage receives", async () => {
+    it.skipIf(!hasThreadApi || !hasDirectMessageApi)("shares thread state between an opened DM and the reply onDirectMessage receives", async () => {
       await h.init();
       const received: Array<{ state: unknown; subscribed: boolean; threadId: string }> = [];
       const subscribed: Message[] = [];
