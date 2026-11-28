@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import type { Message, Thread } from "chat";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from "vitest";
 import { ALICE, BOT, createHarness, type Harness, WEBHOOK_SECRET } from "./harness";
 
 const ROOM = "room-engineering";
@@ -270,6 +270,85 @@ describe("webhook ingress", () => {
       expect(degraded.adapter.botUserId).toBeUndefined();
       expect(seen).toEqual(["@helper still there?"]);
       expect(degraded.logger.entries.some((entry) => entry.message === "Could not fetch Webex bot identity")).toBe(true);
+    });
+
+    describe("after /people/me failed at startup", () => {
+      const MINUTE = 60 * 1000;
+      let start: number;
+      let now: MockInstance<() => number>;
+      let degraded: Harness;
+
+      beforeEach(() => {
+        vi.unstubAllGlobals();
+        degraded = createHarness({ discoverBotIdentity: true });
+        degraded.api.addRoom({ id: "direct-alice", type: "direct" });
+        start = Date.now();
+        now = vi.spyOn(Date, "now").mockReturnValue(start);
+      });
+
+      afterEach(() => {
+        now.mockRestore();
+      });
+
+      const identityRequests = () => degraded.api.requestsTo("GET", "/people/me").length;
+
+      it("learns its identity on a later webhook, then drops its own echoes and names DMs by person", async () => {
+        degraded.api.failNext({ method: "GET", path: "/people/me" }, 500);
+        const seen: Array<{ text: string; threadId: string }> = [];
+        degraded.chat.onNewMention(async (thread, message) => {
+          seen.push({ text: message.text, threadId: thread.id });
+        });
+        await degraded.init();
+        expect(degraded.adapter.botUserId).toBeUndefined();
+
+        now.mockReturnValue(start + MINUTE + 1);
+        await degraded.deliverMessage({ roomId: "direct-alice", personId: BOT.id, text: "echo" });
+        await degraded.deliverMessage({ roomId: "direct-alice", personId: ALICE.id, text: "real" });
+
+        expect(identityRequests()).toBe(2);
+        expect(degraded.adapter.botUserId).toBe(BOT.id);
+        expect(seen).toEqual([{ text: "real", threadId: await degraded.adapter.openDM(ALICE.id) }]);
+      });
+
+      it("asks again at most once a minute while /people/me keeps failing", async () => {
+        degraded.api.failNext({ method: "GET", path: "/people/me" }, 500, { times: 3 });
+        await degraded.init();
+
+        now.mockReturnValue(start + MINUTE / 2);
+        await degraded.deliverMessage({ roomId: "direct-alice", personId: ALICE.id, text: "one" });
+        expect(identityRequests()).toBe(1);
+
+        now.mockReturnValue(start + MINUTE + 1);
+        await degraded.deliverMessage({ roomId: "direct-alice", personId: ALICE.id, text: "two" });
+        await degraded.deliverMessage({ roomId: "direct-alice", personId: ALICE.id, text: "three" });
+        expect(identityRequests()).toBe(2);
+        expect(degraded.adapter.botUserId).toBeUndefined();
+      });
+
+      it("makes concurrent webhooks wait for one shared /people/me request", async () => {
+        degraded.api.failNext({ method: "GET", path: "/people/me" }, 500);
+        const seen: string[] = [];
+        degraded.chat.onNewMention(async (_thread, message) => {
+          seen.push(message.text);
+        });
+        await degraded.init();
+        // Answer /people/me last, so the echo is fetched while it is in flight.
+        vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (String(input).endsWith("/people/me")) {
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          return degraded.api.fetch(input, init);
+        });
+
+        now.mockReturnValue(start + MINUTE + 1);
+        await Promise.all([
+          degraded.deliverMessage({ roomId: "direct-alice", personId: ALICE.id, text: "real" }),
+          degraded.deliverMessage({ roomId: "direct-alice", personId: BOT.id, text: "echo" }),
+        ]);
+
+        expect(identityRequests()).toBe(2);
+        expect(seen).toEqual(["real"]);
+      });
     });
   });
 });

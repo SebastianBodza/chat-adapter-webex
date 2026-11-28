@@ -305,6 +305,33 @@ describe("card actions and modals", () => {
       expect(h.logger.entries.filter((entry) => entry.level === "error")).toHaveLength(0);
     });
 
+    it("keeps a modal opened from a DM card on the DM's thread through errors and submit", async () => {
+      const dmThreadId = await h.adapter.openDM(BOB.id);
+      await h.adapter.postMessage(
+        dmThreadId,
+        Card({ title: "Need help?", children: [Actions([Button({ id: "report", label: "Report issue" })])] })
+      );
+      const dmCard = h.api.botMessages().at(-1) as StoredMessage;
+      const dmRoom = dmCard.roomId;
+      respond = (event) =>
+        event.values.summary ? undefined : { action: "errors", errors: { summary: "Summary is required" } };
+
+      await click(dmCard, "Report issue", BOB.id);
+      const form = h.api.botMessages().at(-1) as StoredMessage;
+      expect(form).toMatchObject({ roomId: dmRoom, markdown: expect.stringContaining("Incident report") });
+      expect(form.parentId).toBeUndefined();
+
+      await click(form, "File it", BOB.id, { summary: "", severity: "low" });
+      expect(h.api.botMessages().at(-1)).toMatchObject({
+        roomId: dmRoom,
+        markdown: expect.stringContaining("- summary: Summary is required"),
+      });
+
+      await click(form, "File it", BOB.id, { summary: "Printer on fire", severity: "high" });
+      expect(submits.map((event) => event.relatedThread?.id)).toEqual([dmThreadId, dmThreadId]);
+      expect(h.api.messages.has(form.id)).toBe(false);
+    });
+
     it("ignores modal submissions without a callback ID", async () => {
       const modalMessage = await openModalCard();
 

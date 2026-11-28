@@ -219,8 +219,15 @@ describe("full journey", () => {
     expect(edited?.text).toContain("resolved");
 
     const channelId = bot.adapter.channelIdFromThreadId(threadId);
-    const { threads } = await bot.adapter.listThreads(channelId, { limit: 50 });
-    const listed = threads.find((candidate) => candidate.rootMessage.id === root.id);
+    // The channel listing lags on its own, separately from the thread history above.
+    const listed = await eventually(
+      async () => {
+        const { threads } = await bot.adapter.listThreads(channelId, { limit: 50 });
+        const found = threads.find((candidate) => candidate.rootMessage.id === root.id);
+        return found?.replyCount ? found : undefined;
+      },
+      { timeoutMs: bot.ctx.timeoutMs, intervalMs: 3000, what: "the channel listing to include the follow-up" }
+    );
     expect(listed?.id).toBe(threadId);
     expect(listed?.replyCount).toBe(1);
 
@@ -275,8 +282,8 @@ describe("full journey", () => {
     const thanks = await bot.user.sendMessage({ toPersonId: bot.ctx.bot.id, markdown: `thanks! ${t}` });
     const { thread } = await bot.waitFor("direct", (e) => e.message.id === thanks.id, "the DM answer");
     expect(thread.isDM).toBe(true);
-    // openDM() names the DM by person and incoming DMs name it by room, so the
-    // two thread IDs differ; both must still reach the same Webex conversation.
+    // One thread ID for the DM, whether the bot opened it or the user wrote (#28).
+    expect(thread.id).toBe(dmThreadId);
     const welcome = await eventually(
       async () => {
         const { items } = await bot.user.request<{ items: WebexMessageInfo[] }>(

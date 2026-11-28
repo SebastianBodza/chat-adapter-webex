@@ -1,5 +1,17 @@
 # @bitbasti/chat-adapter-webex
 
+## Unreleased
+
+### Minor Changes
+
+- A DM now has one thread ID, whether the bot opened it with `openDM()` or the person wrote first. Incoming DMs, card actions and modals in a DM, and the bot's own DM messages all use the person-based ID that `openDM(personId)` returns. So thread state and subscriptions set on an `openDM()` thread now apply to the person's replies, and the reverse (#28). (The `chat` SDK still sends DMs to `onDirectMessage` handlers when any are registered, before it checks subscriptions.) An incoming DM also stores the person's DM room in Chat state, so editing in that DM works right away; the stored mapping is refreshed daily while the DM is active, and a failed state write is logged without dropping the message. `listThreads` on a DM channel returns that one DM thread instead of one thread per message. See "Direct messages" in the README.
+
+  **Migration:** incoming DMs used to be threaded by the Webex room ID, and their channel ID came from that room too. Thread and channel state stored under those IDs, such as subscriptions to a DM, isn't found under the new IDs; subscribe again from the next message. Room-based DM thread IDs you saved still work for posting, editing and history. DM thread IDs now name the person, not the bot's room, so bots that share one state store need separate `keyPrefix`es.
+
+### Patch Changes
+
+- If the bot's `/people/me` lookup failed at startup, the adapter never asked again, so it couldn't recognize its own messages until it restarted (Webex sends webhooks for them too) and could answer itself. Webhooks now retry the lookup, at most once a minute and with one request shared by concurrent webhooks. Until it succeeds, DMs keep their room-based thread IDs instead of being filed under the bot.
+
 ## 0.2.0
 
 ### Minor Changes

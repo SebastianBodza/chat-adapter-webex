@@ -194,8 +194,16 @@ export class FakeWebexApi {
     return [...this.messages.values()].filter((message) => message.personId === this.bot.id);
   }
 
+  /**
+   * The bot's 1:1 room with `personId`: the one the bot created for them, or a
+   * direct room the person has written in. Like Webex, one room per pair.
+   */
   directRoomFor(personId: string): WebexRoom | undefined {
-    return [...this.rooms.values()].find((room) => room.type === "direct" && room.id === `direct-${personId}`);
+    const direct = [...this.rooms.values()].filter((room) => room.type === "direct");
+    return (
+      direct.find((room) => room.id === `direct-${personId}`) ??
+      direct.find((room) => [...this.messages.values()].some((m) => m.roomId === room.id && m.personId === personId))
+    );
   }
 
   // ---------------------------------------------------------------------------

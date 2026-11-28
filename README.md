@@ -50,7 +50,7 @@ bot.onNewMention(async (thread, message) => {
 | `webhookSecret` | `string` | `WEBEX_WEBHOOK_SECRET` | Shared secret for verifying webhook signatures |
 | `baseUrl` | `string` | `"https://webexapis.com/v1"` | Webex API base URL |
 | `userName` | `string` | `"webex-bot"` | Bot display name (overridden by the bot's Webex profile on initialization) |
-| `botUserId` | `string` | Auto-detected via `/people/me` | Webex person ID of the bot (skips the `/people/me` call if provided) |
+| `botUserId` | `string` | Auto-detected via `/people/me` | Webex person ID of the bot (skips the `/people/me` call if provided). If the lookup fails at startup, webhooks retry it at most once a minute |
 | `logger` | `Logger` | `ConsoleLogger` | Custom logger instance |
 
 ## Platform setup
@@ -77,6 +77,12 @@ bot.onNewMention(async (thread, message) => {
 - File uploads (single file per message)
 - Thread support (parentId-based threading)
 - Webhook signature verification (HMAC-SHA1)
+
+### Direct messages
+
+A 1:1 conversation has one thread ID: the one `openDM(personId)` returns. Incoming DMs, card actions and modals in a DM, and the bot's own DM messages all use it, so thread state and subscriptions set on an `openDM()` thread apply to the person's replies. The `chat` SDK sends DMs to `onDirectMessage` handlers when you register any, even in a subscribed thread; otherwise they arrive as `onSubscribedMessage` or `onNewMention`.
+
+Webex needs the DM's room ID for edits and history, so the adapter stores it in Chat state (`webex:dm-room:<personId>`, kept for 30 days after the DM was last active) for every instance to read. DM thread IDs name the person, not the bot, so if several bots share one state store, give each its own `keyPrefix`.
 
 ### Errors
 
