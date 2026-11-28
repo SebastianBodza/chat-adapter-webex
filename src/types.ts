@@ -53,6 +53,11 @@ export interface WebexRoom {
   isLocked?: boolean;
   /** ISO 8601 timestamp of the last activity in the room. */
   lastActivity?: string;
+  /**
+   * Whether the space is public: discoverable and joinable by anyone in its
+   * organization. Webex sends it for group spaces.
+   */
+  isPublic?: boolean;
 }
 
 /** Person details returned by the Webex People API. */
@@ -69,6 +74,8 @@ export interface WebexPerson {
   emails?: string[];
   /** URL of the person's avatar image. */
   avatar?: string;
+  /** The organization the person belongs to. */
+  orgId?: string;
 }
 
 /** Attachment action payload returned when a user interacts with an Adaptive Card. */

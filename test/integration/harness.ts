@@ -12,12 +12,16 @@ import { FakeWebexApi, type StoredMessage } from "./fake-webex-api";
 export const BOT_TOKEN = "integration-bot-token";
 export const WEBHOOK_SECRET = "integration-webhook-secret";
 
+/** The organization the bot and its default users belong to. */
+export const HOME_ORG = "org-home";
+
 export const BOT: WebexPerson = {
   id: "bot-person-id",
   displayName: "Helper Bot",
   nickName: "helper",
   emails: ["helper@webex.bot"],
   type: "bot",
+  orgId: HOME_ORG,
 };
 
 export const ALICE: WebexPerson = {
@@ -25,6 +29,7 @@ export const ALICE: WebexPerson = {
   displayName: "Alice Example",
   emails: ["alice@example.com"],
   type: "person",
+  orgId: HOME_ORG,
 };
 
 export const BOB: WebexPerson = {
@@ -32,6 +37,7 @@ export const BOB: WebexPerson = {
   displayName: "Bob Example",
   emails: ["bob@example.com"],
   type: "person",
+  orgId: HOME_ORG,
 };
 
 export interface RecordingLogger extends Logger {
