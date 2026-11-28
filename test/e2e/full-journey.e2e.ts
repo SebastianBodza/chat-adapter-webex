@@ -219,8 +219,15 @@ describe("full journey", () => {
     expect(edited?.text).toContain("resolved");
 
     const channelId = bot.adapter.channelIdFromThreadId(threadId);
-    const { threads } = await bot.adapter.listThreads(channelId, { limit: 50 });
-    const listed = threads.find((candidate) => candidate.rootMessage.id === root.id);
+    // The channel listing lags on its own, separately from the thread history above.
+    const listed = await eventually(
+      async () => {
+        const { threads } = await bot.adapter.listThreads(channelId, { limit: 50 });
+        const found = threads.find((candidate) => candidate.rootMessage.id === root.id);
+        return found?.replyCount ? found : undefined;
+      },
+      { timeoutMs: bot.ctx.timeoutMs, intervalMs: 3000, what: "the channel listing to include the follow-up" }
+    );
     expect(listed?.id).toBe(threadId);
     expect(listed?.replyCount).toBe(1);
 
