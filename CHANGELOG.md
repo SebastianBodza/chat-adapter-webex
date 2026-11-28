@@ -1,6 +1,6 @@
 # @bitbasti/chat-adapter-webex
 
-## Unreleased
+## 0.3.0
 
 ### Minor Changes
 
