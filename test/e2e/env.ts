@@ -15,7 +15,7 @@ export interface E2EEnv {
 
 let loaded = false;
 
-function positiveInt(name: string, fallback: number, max = Number.MAX_SAFE_INTEGER): number {
+function positiveInt(name: string, fallback: number, max: number): number {
   const raw = process.env[name];
   if (!raw) return fallback;
   const value = Number(raw);
@@ -45,7 +45,7 @@ export function readEnv(): E2EEnv {
     roomId: process.env.WEBEX_E2E_ROOM_ID || undefined,
     publicUrl: process.env.WEBEX_E2E_PUBLIC_URL?.replace(/\/+$/, "") || undefined,
     port: positiveInt("WEBEX_E2E_PORT", 8787, 65_535),
-    timeoutMs: positiveInt("WEBEX_E2E_TIMEOUT_MS", 60_000),
+    timeoutMs: positiveInt("WEBEX_E2E_TIMEOUT_MS", 60_000, 2_147_483_647),
     keep: process.env.WEBEX_E2E_KEEP === "1",
   };
 }

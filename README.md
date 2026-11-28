@@ -158,8 +158,10 @@ The suite creates a group space with the bot and the user (or uses
 `WEBEX_E2E_ROOM_ID`), registers `messages` and `attachmentActions` webhooks
 with a random secret, and removes the webhooks afterwards. A space it created
 is deleted. An existing `WEBEX_E2E_ROOM_ID` space is never deleted; instead the
-suite deletes every message the bot or the user posted there (or in their DM)
-since the run started, so use a space nobody else posts in as either account. `WEBEX_E2E_KEEP=1` keeps the messages
+suite deletes the messages the bot or the user posted there (or in their DM)
+since the run started, so use a space nobody else posts in as either account.
+It looks at the newest 200 messages of the space and one page of the DM, so a
+very long run can leave older messages behind. `WEBEX_E2E_KEEP=1` keeps the messages
 (and a created space) for inspection.
 
 | File | Covers |
