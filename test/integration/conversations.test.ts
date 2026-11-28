@@ -499,7 +499,8 @@ describe("conversations end to end", () => {
       it("doesn't use a DM room another bot stored in the same state", async () => {
         h.api.addMessage({ roomId: aliceRoom, personId: ALICE.id, text: "hi" });
         await h.init();
-        await h.state.set(`webex:dm-room:${ALICE.id}`, "another-bots-dm-room");
+        await h.state.set(`webex:dm-room:another-bot:${ALICE.id}`, "another-bots-dm-room");
+        await h.state.set(`webex:dm-room:${ALICE.id}`, "a-dm-room-from-before-0.3");
 
         const history = await h.adapter.fetchMessages(await h.adapter.openDM(ALICE.id));
         expect(history.messages.map((message) => message.text)).toEqual(["hi"]);

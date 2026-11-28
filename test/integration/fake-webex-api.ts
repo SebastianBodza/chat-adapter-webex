@@ -323,9 +323,7 @@ export class FakeWebexApi {
       return webexError(404, "Failed to get one on one conversation");
     }
     const max = Math.min(Number(query.get("max") || 50), 100);
-    const items = [...this.messages.values()]
-      .filter((message) => message.roomId === room.id)
-      .reverse()
+    const items = this.roomMessagesNewestFirst(room.id)
       .slice(0, max)
       .map((message) => this.publicMessage(message));
     return json({ items });
@@ -354,6 +352,18 @@ export class FakeWebexApi {
     return json({ items: [...members].map((personId) => ({ roomId: room.id, personId })) });
   }
 
+  /** Newest first; insertion order breaks timestamp ties so the order is total. */
+  private roomMessagesNewestFirst(roomId: string): StoredMessage[] {
+    const insertionOrder = new Map([...this.messages.keys()].map((id, index) => [id, index]));
+    return [...this.messages.values()]
+      .filter((message) => message.roomId === roomId)
+      .sort(
+        (a, b) =>
+          Date.parse(b.created ?? "") - Date.parse(a.created ?? "") ||
+          (insertionOrder.get(b.id) ?? 0) - (insertionOrder.get(a.id) ?? 0)
+      );
+  }
+
   private listMessages(query: URLSearchParams): Response {
     const roomId = query.get("roomId");
     if (!roomId) {
@@ -372,15 +382,7 @@ export class FakeWebexApi {
     const max = Math.min(Number(query.get("max") || 50), 100);
     const beforeMessage = query.get("beforeMessage");
 
-    // Newest first; insertion order breaks timestamp ties so the order is total.
-    const insertionOrder = new Map([...this.messages.keys()].map((id, index) => [id, index]));
-    let items = [...this.messages.values()]
-      .filter((message) => message.roomId === roomId)
-      .sort(
-        (a, b) =>
-          Date.parse(b.created ?? "") - Date.parse(a.created ?? "") ||
-          (insertionOrder.get(b.id) ?? 0) - (insertionOrder.get(a.id) ?? 0)
-      );
+    let items = this.roomMessagesNewestFirst(roomId);
 
     // The cursor is a position in the full room timeline, applied before any
     // filter, so messages sharing the pivot's timestamp are never skipped.

@@ -11,7 +11,7 @@
 ### Patch Changes
 
 - A DM's history, thread info and edits no longer depend on the room being in Chat state. When the stored entry is missing (expired, a new state store, or a DM from before this release), the adapter asks Webex for the person's DM room (`GET /messages/direct`) and stores it. The stored entry is now keyed by bot as well, so bots that share one state store no longer read each other's DM rooms (#30).
-- A DM where only the bot has written now gets the person-based thread ID from `listThreads` and webhooks on an instance that hasn't seen it, too: the adapter reads the room's memberships to find the person (#31). The sync `parseMessage` still uses only what is cached.
+- A DM where only the bot has written now gets the person-based thread ID from `listThreads` on an instance that hasn't seen it, too: the adapter reads the room's memberships to find the person (#31). The sync `parseMessage` still uses only what is cached.
 - If the bot's `/people/me` lookup failed at startup, the adapter never asked again, so it couldn't recognize its own messages until it restarted (Webex sends webhooks for them too) and could answer itself. Webhooks now retry the lookup, at most once a minute and with one request shared by concurrent webhooks. Until it succeeds, DMs keep their room-based thread IDs instead of being filed under the bot.
 
 ## 0.2.0

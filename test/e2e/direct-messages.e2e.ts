@@ -111,7 +111,11 @@ describe("direct messages", () => {
 
     const roomId = (await directMessages())[0]?.roomId as string;
     const roomChannel = adapter.channelIdFromThreadId(adapter.encodeThreadId({ roomId, rootMessageId: "root" }));
-    const { threads } = await adapter.listThreads(roomChannel);
-    expect(threads[0]?.id).toBe(threadId);
+    // Webex's listings can lag behind a new message.
+    const listed = await eventually(
+      async () => (await adapter.listThreads(roomChannel)).threads.find((thread) => thread.id === threadId),
+      { timeoutMs: bot.ctx.timeoutMs, intervalMs: 3000, what: "the DM thread in the listing" }
+    );
+    expect(listed.id).toBe(threadId);
   });
 });

@@ -185,6 +185,12 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
         botUserId: this._botUserId,
         userName: this._userName,
       });
+      // DM rooms learned before the bot knew its ID had no state key yet.
+      for (const [personId, roomId] of this.dmRoomCache) {
+        if (!this.dmRoomPersisted.has(personId)) {
+          await this.setDmRoom(personId, roomId);
+        }
+      }
     } catch (error) {
       this.logger.warn("Could not fetch Webex bot identity", { error });
     }
@@ -1433,8 +1439,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
   ): Promise<string> {
     if (this.isDirectRoom(message)) {
       const personId =
-        this.otherPerson(counterpartId) ??
-        (await this.dmPersonForRoom(message.roomId));
+        this.otherPerson(counterpartId) ?? this.dmPersonCache.get(message.roomId);
       if (personId) {
         await this.setDmRoom(personId, message.roomId);
         return this.dmThreadId(personId);
