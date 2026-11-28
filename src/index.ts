@@ -60,6 +60,7 @@ const DEFAULT_WEBEX_BASE_URL = "https://webexapis.com/v1";
 const DM_ROOT_SENTINEL = "root";
 const DM_ROOM_PREFIX = "dm:";
 const AUTHOR_LOOKUP_BATCH = 5;
+const DM_MAPPING_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const EMOJI_PLACEHOLDER_REGEX = /\{\{emoji:([a-z0-9_]+)\}\}/gi;
 const HMAC_SHA1_HEX_LENGTH = 40;
 const MAX_WEBEX_PAGE_SIZE = 100;
@@ -109,6 +110,8 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
   private readonly personCache = new Map<string, WebexPerson>();
   private readonly roomTypeCache = new Map<string, "direct" | "group">();
   private readonly dmRoomCache = new Map<string, string>();
+  /** DM room ID → the person on the other side of the bot. */
+  private readonly dmPersonCache = new Map<string, string>();
 
   constructor(config: WebexAdapterConfig) {
     this.botToken = config.botToken;
@@ -224,11 +227,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
       this.roomTypeCache.set(message.roomId, message.roomType);
     }
 
-    const rootMessageId = this.getRootMessageId(message);
-    const threadId = this.encodeThreadId({
-      roomId: message.roomId,
-      rootMessageId,
-    });
+    const threadId = await this.threadIdForMessage(message, message.personId);
     await this.loadAuthors([message]);
     const parsedMessage = this.parseWebexMessage(message, threadId);
 
@@ -258,11 +257,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
       this.roomTypeCache.set(message.roomId, message.roomType);
     }
 
-    const rootMessageId = this.getRootMessageId(message);
-    const threadId = this.encodeThreadId({
-      roomId: message.roomId,
-      rootMessageId,
-    });
+    const threadId = await this.threadIdForMessage(message, action.personId);
 
     const author = await this.buildActionAuthor(
       action.personId,
@@ -1203,11 +1198,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
   }
 
   async openDM(userId: string): Promise<string> {
-    const roomId = `${DM_ROOM_PREFIX}${userId}`;
-    return this.encodeThreadId({
-      roomId,
-      rootMessageId: DM_ROOT_SENTINEL,
-    });
+    return this.dmThreadId(userId);
   }
 
   async openModal(
@@ -1287,12 +1278,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     if (raw.roomType) {
       this.roomTypeCache.set(raw.roomId, raw.roomType);
     }
-    const rootMessageId = this.getRootMessageId(raw);
-    const threadId = this.encodeThreadId({
-      roomId: raw.roomId,
-      rootMessageId,
-    });
-    return this.parseWebexMessage(raw, threadId);
+    return this.parseWebexMessage(raw, this.threadIdForMessageSync(raw));
   }
 
   renderFormatted(content: FormattedContent): string {
@@ -1340,6 +1326,62 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
       },
       attachments,
       isMention: this.isMessageMention(raw, text),
+    });
+  }
+
+  /**
+   * The thread ID for a message. DMs always get the person-based ID that
+   * openDM() returns (`dm:<personId>`), whichever side wrote the message, so
+   * one 1:1 conversation has one thread ID. `counterpartId` is the person on
+   * the other side of the bot (the sender of an incoming message, the person
+   * who pressed a card button); it also teaches the adapter the DM's room.
+   * Group-space messages are threaded by root.
+   */
+  private async threadIdForMessage(
+    message: WebexMessage,
+    counterpartId?: string
+  ): Promise<string> {
+    if (this.isDirectRoom(message)) {
+      const personId =
+        this.otherPerson(counterpartId) ??
+        this.otherPerson(message.personId) ??
+        this.dmPersonCache.get(message.roomId);
+      if (personId) {
+        await this.setDmRoom(personId, message.roomId);
+        return this.dmThreadId(personId);
+      }
+    }
+    return this.threadIdForMessageSync(message);
+  }
+
+  /** Like threadIdForMessage, from what the adapter has cached (no state or API reads). */
+  private threadIdForMessageSync(message: WebexMessage): string {
+    if (this.isDirectRoom(message)) {
+      const personId =
+        this.otherPerson(message.personId) ?? this.dmPersonCache.get(message.roomId);
+      if (personId) {
+        return this.dmThreadId(personId);
+      }
+    }
+    return this.encodeThreadId({
+      roomId: message.roomId,
+      rootMessageId: this.getRootMessageId(message),
+    });
+  }
+
+  private isDirectRoom(message: Pick<WebexMessage, "roomId" | "roomType">): boolean {
+    return (message.roomType || this.roomTypeCache.get(message.roomId)) === "direct";
+  }
+
+  /** `personId` unless it is missing or the bot itself. */
+  private otherPerson(personId?: string): string | undefined {
+    return personId && personId !== this._botUserId ? personId : undefined;
+  }
+
+  private dmThreadId(personId: string): string {
+    return this.encodeThreadId({
+      roomId: `${DM_ROOM_PREFIX}${personId}`,
+      rootMessageId: DM_ROOT_SENTINEL,
     });
   }
 
@@ -1422,12 +1464,14 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
   }
 
   private async setDmRoom(personId: string, roomId: string): Promise<void> {
+    const known = this.dmRoomCache.get(personId) === roomId;
     this.dmRoomCache.set(personId, roomId);
+    this.dmPersonCache.set(roomId, personId);
     this.roomTypeCache.set(roomId, "direct");
-    if (this.chat) {
+    if (this.chat && !known) {
       await this.chat
         .getState()
-        .set(`webex:dm-room:${personId}`, roomId, 30 * 24 * 60 * 60 * 1000);
+        .set(`webex:dm-room:${personId}`, roomId, DM_MAPPING_TTL_MS);
     }
   }
 
@@ -1446,6 +1490,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
       .get<string>(`webex:dm-room:${personId}`);
     if (fromState) {
       this.dmRoomCache.set(personId, fromState);
+      this.dmPersonCache.set(fromState, personId);
       this.roomTypeCache.set(fromState, "direct");
       return fromState;
     }

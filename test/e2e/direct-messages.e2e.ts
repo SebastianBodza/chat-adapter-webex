@@ -47,6 +47,7 @@ describe("direct messages", () => {
     expect(message.author).toMatchObject({ userId: bot.ctx.user.id, isBot: false, isMe: false });
     expect(thread.isDM).toBe(true);
     expect(bot.adapter.isDM(thread.id)).toBe(true);
+    expect(thread.id).toBe(await bot.adapter.openDM(bot.ctx.user.id));
     expect(bot.events.filter((event) => event.type === "mention" && event.message.id === sent.id)).toHaveLength(0);
 
     const reply = await waitForDirect((m) => m.text === `dm reply ${t}`, "the DM reply");

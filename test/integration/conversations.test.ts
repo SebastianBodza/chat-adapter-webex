@@ -1,8 +1,8 @@
 import { ValidationError } from "../../src/index";
-import { Actions, Button, Card, CardText, type Message, paragraph, root, strong, text, type Thread } from "chat";
+import { type ActionEvent, Actions, Button, Card, CardText, type Message, paragraph, root, strong, text, type Thread } from "chat";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { StoredMessage } from "./fake-webex-api";
-import { adaptiveCardOf, ALICE, BOB, BOT, BOT_TOKEN, createHarness, type Harness } from "./harness";
+import { adaptiveCardOf, ALICE, BOB, BOT, BOT_TOKEN, createHarness, type Harness, submitDataOf } from "./harness";
 
 const ROOM = "room-engineering";
 
@@ -183,6 +183,97 @@ describe("conversations end to end", () => {
         "thanks!",
       ]);
       expect(history.messages.every((message) => message.threadId === threadId)).toBe(true);
+    });
+
+    // https://github.com/SebastianBodza/chat-adapter-webex/issues/28
+    it("gives a DM the same thread ID whether the bot opened it or the person wrote first", async () => {
+      h.api.addRoom({ id: "direct-alice", type: "direct" });
+      const mentions: Thread[] = [];
+      h.chat.onNewMention(async (thread) => {
+        mentions.push(thread);
+      });
+
+      await h.deliverMessage({ roomId: "direct-alice", personId: ALICE.id, text: "hi" });
+
+      expect(mentions[0]?.id).toBe(await h.adapter.openDM(ALICE.id));
+      expect(h.adapter.isDM(mentions[0]?.id ?? "")).toBe(true);
+      // The incoming DM taught the adapter Alice's room, for every instance.
+      expect(await h.state.get(`webex:dm-room:${ALICE.id}`)).toBe("direct-alice");
+    });
+
+    it("delivers a reply to a DM the bot opened and subscribed to as a subscribed message", async () => {
+      await h.init();
+      const subscribed: Array<{ message: Message; thread: Thread }> = [];
+      const mentions: Message[] = [];
+      h.chat.onSubscribedMessage(async (thread, message) => {
+        subscribed.push({ thread, message });
+      });
+      h.chat.onNewMention(async (_thread, message) => {
+        mentions.push(message);
+      });
+
+      const dm = h.chat.thread(await h.adapter.openDM(BOB.id));
+      await dm.subscribe();
+      await dm.post("Reply here when you're ready");
+      const roomId = h.api.directRoomFor(BOB.id)?.id as string;
+
+      await h.deliverMessage({ roomId, personId: BOB.id, text: "ready!" });
+
+      expect(mentions).toEqual([]);
+      expect(subscribed.map(({ message }) => message.text)).toEqual(["ready!"]);
+      expect(subscribed[0]?.thread.id).toBe(dm.id);
+    });
+
+    it("puts a card action from a DM on the DM's thread", async () => {
+      await h.init();
+      const actions: ActionEvent[] = [];
+      h.chat.onAction("ack", async (event) => {
+        actions.push(event);
+        await event.thread?.post("Acknowledged");
+      });
+
+      const threadId = await h.adapter.openDM(BOB.id);
+      await h.adapter.postMessage(
+        threadId,
+        Card({ title: "Deploy?", children: [CardText("Ready"), Actions([Button({ id: "ack", label: "Ack" })])] })
+      );
+      const card = h.api.botMessages()[0] as StoredMessage;
+
+      await h.deliverAction({
+        messageId: card.id,
+        roomId: card.roomId,
+        personId: BOB.id,
+        inputs: submitDataOf(adaptiveCardOf(card), "Ack"),
+      });
+
+      expect(actions[0]?.threadId).toBe(threadId);
+      expect(actions[0]?.thread?.isDM).toBe(true);
+      expect(h.api.botMessages().map((message) => [message.roomId, message.markdown])).toEqual([
+        [card.roomId, expect.stringContaining("Deploy?")],
+        [card.roomId, "Acknowledged"],
+      ]);
+    });
+
+    it("names the bot's own DM messages by person once it knows the room", async () => {
+      await h.init();
+      const threadId = await h.adapter.openDM(BOB.id);
+      await h.adapter.postMessage(threadId, "ping");
+      const own = h.api.botMessages()[0] as StoredMessage;
+
+      const parsed = h.adapter.parseMessage(own);
+      expect(parsed.threadId).toBe(threadId);
+      expect(parsed.author).toMatchObject({ isMe: true, isBot: true });
+    });
+
+    it("still accepts room-based DM thread IDs from before 0.3", async () => {
+      h.api.addRoom({ id: "direct-alice", type: "direct" });
+      h.api.addMessage({ roomId: "direct-alice", personId: ALICE.id, text: "older" });
+      const legacy = h.adapter.encodeThreadId({ roomId: "direct-alice", rootMessageId: "root" });
+
+      await h.adapter.postMessage(legacy, "still works");
+      expect(h.api.botMessages().map((message) => message.roomId)).toEqual(["direct-alice"]);
+      const history = await h.adapter.fetchMessages(legacy);
+      expect(history.messages.map((message) => message.text)).toEqual(["older", "still works"]);
     });
 
     it("resolves a DM room from shared state in a fresh adapter instance", async () => {

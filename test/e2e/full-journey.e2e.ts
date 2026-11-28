@@ -275,8 +275,8 @@ describe("full journey", () => {
     const thanks = await bot.user.sendMessage({ toPersonId: bot.ctx.bot.id, markdown: `thanks! ${t}` });
     const { thread } = await bot.waitFor("direct", (e) => e.message.id === thanks.id, "the DM answer");
     expect(thread.isDM).toBe(true);
-    // openDM() names the DM by person and incoming DMs name it by room, so the
-    // two thread IDs differ; both must still reach the same Webex conversation.
+    // One thread ID for the DM, whether the bot opened it or the user wrote (#28).
+    expect(thread.id).toBe(dmThreadId);
     const welcome = await eventually(
       async () => {
         const { items } = await bot.user.request<{ items: WebexMessageInfo[] }>(
