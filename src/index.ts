@@ -65,6 +65,47 @@ const BOT_IDENTITY_RETRY_MS = 60 * 1000;
 const PERSON_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 /** People kept in memory per instance; the oldest are dropped beyond this. */
 const PERSON_CACHE_MAX = 1000;
+
+/** A person as kept in Chat state, with when Webex was asked. */
+interface StoredWebexPerson {
+  person: WebexPerson;
+  fetchedAt: number;
+}
+
+/**
+ * Yields from `source` until `signal` aborts, even while waiting for the next
+ * chunk, then stops the source. The same as Chat's own stream wrapper, for
+ * callers of `adapter.stream()` that pass a signal directly.
+ */
+async function* untilAborted<T>(
+  source: AsyncIterable<T>,
+  signal: AbortSignal | undefined
+): AsyncIterable<T> {
+  if (!signal) {
+    yield* source;
+    return;
+  }
+  const iterator = source[Symbol.asyncIterator]();
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<IteratorResult<T>>((resolve) => {
+    onAbort = () => resolve({ done: true, value: undefined });
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    while (!signal.aborted) {
+      const result = await Promise.race([iterator.next(), aborted]);
+      if (result.done || signal.aborted) {
+        return;
+      }
+      yield result.value;
+    }
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+    iterator.return?.().catch(() => undefined);
+  }
+}
 /**
  * Interim edits a streamed reply may use. Webex allows 10 edits per message,
  * so this leaves room for the final text (and one spare).
@@ -223,7 +264,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
         method: "GET",
       });
       this._botUserId = me.id;
-      this.rememberPerson(me);
+      this.rememberPerson(me, Date.now());
       this._userName = me.nickName || me.displayName || this._userName;
       this.logger.info("Webex auth completed", {
         botUserId: this._botUserId,
@@ -918,10 +959,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     );
     let lastUpdateAt = 0;
 
-    for await (const chunk of textStream) {
-      if (options?.signal?.aborted) {
-        break;
-      }
+    for await (const chunk of untilAborted(textStream, options?.signal)) {
       text +=
         typeof chunk === "string"
           ? chunk
@@ -958,7 +996,8 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     }
 
     if (!sent) {
-      // Nothing to show: Webex rejects empty messages.
+      // Nothing to show: Webex rejects empty messages. Like the Teams adapter,
+      // return a message without an id rather than posting a blank one.
       return { id: "", threadId, raw: { id: "", roomId: "" } as WebexMessage };
     }
     if (text !== shown) {
@@ -1501,7 +1540,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     // Webex message objects carry no display name or person type; both come
     // from the person cache, which the adapter's own fetch paths fill through
     // loadAuthors() before parsing (see parseMessage for the public path).
-    const person = raw.personId ? this.personCache.get(raw.personId) : undefined;
+    const person = raw.personId ? this.cachedPerson(raw.personId) : undefined;
     const displayName =
       raw.personDisplayName || person?.displayName || person?.nickName;
     const fullName =
@@ -1898,18 +1937,26 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
    * next time.
    */
   private async getPerson(personId: string): Promise<WebexPerson | undefined> {
-    const cached = this.personCache.get(personId);
-    const fetchedAt = this.personFetchedAt.get(personId) ?? 0;
-    if (cached && Date.now() - fetchedAt < PERSON_CACHE_TTL_MS) {
+    const cached = this.cachedPerson(personId);
+    if (cached) {
       return cached;
     }
 
     const key = `webex:person:${personId}`;
     try {
-      const stored = await this.chat?.getState().get<WebexPerson>(key);
-      if (stored) {
-        this.rememberPerson(stored);
-        return stored;
+      const stored = await this.chat
+        ?.getState()
+        .get<StoredWebexPerson | WebexPerson>(key);
+      // Older entries hold the person itself, without a lookup time.
+      const entry =
+        stored && "person" in stored
+          ? stored
+          : stored
+            ? { person: stored, fetchedAt: Date.now() }
+            : undefined;
+      if (entry && Date.now() - entry.fetchedAt < PERSON_CACHE_TTL_MS) {
+        this.rememberPerson(entry.person, entry.fetchedAt);
+        return entry.person;
       }
     } catch (error) {
       this.logger.debug("Could not read Webex person from Chat state", {
@@ -1925,15 +1972,23 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
         { method: "GET" }
       );
     } catch (error) {
-      this.logger.debug("Could not fetch Webex person", { personId, error });
+      // Like Slack's user lookup: a failure is worth a warning, an unknown
+      // person isn't.
+      if (error instanceof ResourceNotFoundError) {
+        this.logger.debug("Webex person not found", { personId });
+      } else {
+        this.logger.warn("Could not fetch Webex person", { personId, error });
+      }
       return undefined;
     }
 
     const { id, displayName, nickName, type, emails, avatar } = person;
     const kept: WebexPerson = { id, displayName, nickName, type, emails, avatar };
-    this.rememberPerson(kept);
+    const fetchedAt = Date.now();
+    this.rememberPerson(kept, fetchedAt);
     try {
-      await this.chat?.getState().set(key, kept, PERSON_CACHE_TTL_MS);
+      const entry: StoredWebexPerson = { person: kept, fetchedAt };
+      await this.chat?.getState().set(key, entry, PERSON_CACHE_TTL_MS);
     } catch (error) {
       this.logger.debug("Could not store Webex person in Chat state", {
         personId,
@@ -1943,11 +1998,19 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     return kept;
   }
 
+  /** A person from this instance's cache, if looked up within PERSON_CACHE_TTL_MS. */
+  private cachedPerson(personId: string): WebexPerson | undefined {
+    const fetchedAt = this.personFetchedAt.get(personId) ?? 0;
+    return Date.now() - fetchedAt < PERSON_CACHE_TTL_MS
+      ? this.personCache.get(personId)
+      : undefined;
+  }
+
   /** Caches a person in memory, dropping the oldest beyond PERSON_CACHE_MAX. */
-  private rememberPerson(person: WebexPerson): void {
+  private rememberPerson(person: WebexPerson, fetchedAt: number): void {
     this.personCache.delete(person.id);
     this.personCache.set(person.id, person);
-    this.personFetchedAt.set(person.id, Date.now());
+    this.personFetchedAt.set(person.id, fetchedAt);
     for (const oldest of this.personCache.keys()) {
       if (this.personCache.size <= PERSON_CACHE_MAX) {
         break;
@@ -1958,7 +2021,9 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
   }
 
   /**
-   * Looks up a Webex person, or null if Webex doesn't know them. Note that
+   * Looks up a Webex person, or null if Webex doesn't know them or the
+   * lookup failed (logged as a warning), like Slack's and Google Chat's
+   * `getUser`. Note that
    * `chat.getUser()` can't route Webex person IDs to this adapter; call
    * `chat.getAdapter("webex").getUser(id)`.
    */

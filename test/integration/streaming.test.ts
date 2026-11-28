@@ -38,4 +38,44 @@ describe("streamed replies", () => {
     expect((reply?.markdown ?? reply?.text ?? "").trim()).toBe(expected);
     expect(reply?.editCount ?? 0).toBeLessThanOrEqual(MAX_EDITS_PER_MESSAGE);
   });
+
+  it("stops a stalled stream on abort and keeps what arrived", async () => {
+    const h = createHarness();
+    h.api.addRoom({ id: ROOM, type: "group", title: "Engineering" });
+    let threadId = "";
+    h.chat.onNewMention(async (thread) => {
+      threadId = thread.id;
+    });
+    await h.deliverMessage({ roomId: ROOM, personId: ALICE.id, text: "explain", mentionedPeople: [BOT.id] });
+    let returned = false;
+    const stalled: AsyncIterable<string> = {
+      [Symbol.asyncIterator]() {
+        let sentFirst = false;
+        return {
+          next: () => {
+            if (!sentFirst) {
+              sentFirst = true;
+              return Promise.resolve({ value: "partial answer", done: false });
+            }
+            return new Promise<IteratorResult<string>>(() => {});
+          },
+          return: () => {
+            returned = true;
+            return Promise.resolve({ value: undefined, done: true });
+          },
+        };
+      },
+    };
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 20);
+
+    const sent = await h.adapter.stream(threadId, stalled, {
+      signal: controller.signal,
+    });
+
+    expect(sent.id).not.toBe("");
+    expect(returned).toBe(true);
+    const [reply] = h.api.botMessages();
+    expect(reply?.markdown).toBe("partial answer");
+  }, 2000);
 });
