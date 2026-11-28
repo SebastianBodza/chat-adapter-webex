@@ -119,9 +119,11 @@ export class FakeWebexApi {
     return person;
   }
 
+  /** Adds a room. Like Webex, every room has `isPublic`, false unless given. */
   addRoom(room: WebexRoom): WebexRoom {
-    this.rooms.set(room.id, room);
-    return room;
+    const stored = { ...room, isPublic: room.isPublic ?? false };
+    this.rooms.set(stored.id, stored);
+    return stored;
   }
 
   /** Stores a message as if a user had sent it. Returns the stored message. */
