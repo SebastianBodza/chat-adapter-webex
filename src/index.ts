@@ -1182,6 +1182,10 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
       ? roomId.slice(DM_ROOM_PREFIX.length)
       : this.dmPersonCache.get(resolvedRoomId) ??
         newestFirst.map((message) => this.otherPerson(message.personId)).find(Boolean);
+    if (personId) {
+      // The returned dm: thread needs the room for history and edits.
+      await this.setDmRoom(personId, resolvedRoomId);
+    }
     const threadId = personId
       ? this.dmThreadId(personId)
       : this.encodeThreadId({ roomId: resolvedRoomId, rootMessageId: DM_ROOT_SENTINEL });

@@ -404,14 +404,33 @@ describe("conversations end to end", () => {
       const start = Date.now();
       const now = vi.spyOn(Date, "now").mockReturnValue(start);
 
-      await h.deliverMessage({ roomId: "direct-alice", personId: ALICE.id, text: "one" });
-      await h.deliverMessage({ roomId: "direct-alice", personId: ALICE.id, text: "two" });
-      expect(dmRoomWrites()).toBe(1);
+      try {
+        await h.deliverMessage({ roomId: "direct-alice", personId: ALICE.id, text: "one" });
+        await h.deliverMessage({ roomId: "direct-alice", personId: ALICE.id, text: "two" });
+        expect(dmRoomWrites()).toBe(1);
 
-      now.mockReturnValue(start + 25 * 60 * 60 * 1000);
-      await h.deliverMessage({ roomId: "direct-alice", personId: ALICE.id, text: "next day" });
-      expect(dmRoomWrites()).toBe(2);
-      now.mockRestore();
+        now.mockReturnValue(start + 25 * 60 * 60 * 1000);
+        await h.deliverMessage({ roomId: "direct-alice", personId: ALICE.id, text: "next day" });
+        expect(dmRoomWrites()).toBe(2);
+      } finally {
+        now.mockRestore();
+      }
+    });
+
+    it("lists a DM by its room and can then read the listed DM thread", async () => {
+      await h.init();
+      h.api.addRoom({ id: "direct-alice", type: "direct" });
+      h.api.addMessage({ roomId: "direct-alice", personId: ALICE.id, text: "hello" });
+      h.api.addMessage({ roomId: "direct-alice", personId: ALICE.id, text: "again" });
+
+      const channelId = h.adapter.channelIdFromThreadId(
+        h.adapter.encodeThreadId({ roomId: "direct-alice", rootMessageId: "root" })
+      );
+      const { threads } = await h.adapter.listThreads(channelId);
+      expect(threads[0]?.id).toBe(await h.adapter.openDM(ALICE.id));
+
+      const { messages } = await h.adapter.fetchMessages(threads[0]?.id as string);
+      expect(messages.map((message) => message.text)).toEqual(["hello", "again"]);
     });
 
     it("lists a DM channel as the one thread openDM() names", async () => {
