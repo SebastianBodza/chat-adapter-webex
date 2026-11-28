@@ -1,4 +1,5 @@
 import { ValidationError } from "../../src/index";
+import { createInMemoryStateAdapter } from "../../src/test-utils";
 import { type ActionEvent, Actions, Button, Card, CardText, type Message, paragraph, root, strong, text, type Thread } from "chat";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { StoredMessage } from "./fake-webex-api";
@@ -263,6 +264,85 @@ describe("conversations end to end", () => {
       const parsed = h.adapter.parseMessage(own);
       expect(parsed.threadId).toBe(threadId);
       expect(parsed.author).toMatchObject({ isMe: true, isBot: true });
+    });
+
+    it("still handles an incoming DM when Chat state rejects the room mapping, and retries the write", async () => {
+      vi.unstubAllGlobals();
+      const base = createInMemoryStateAdapter();
+      let failNext = true;
+      const writes: string[] = [];
+      const flaky = new Proxy(base, {
+        get(target, property, receiver) {
+          if (property !== "set") return Reflect.get(target, property, receiver);
+          return async (key: string, ...rest: unknown[]) => {
+            if (key.startsWith("webex:dm-room:")) {
+              writes.push(key);
+              if (failNext) {
+                failNext = false;
+                throw new Error("state unavailable");
+              }
+            }
+            return (target.set as (...args: unknown[]) => Promise<void>).call(target, key, ...rest);
+          };
+        },
+      });
+      h = createHarness({ state: flaky });
+      h.api.addRoom({ id: "direct-alice", type: "direct" });
+      const received: string[] = [];
+      h.chat.onNewMention(async (_thread, message) => {
+        received.push(message.text);
+      });
+      h.chat.onSubscribedMessage(async (_thread, message) => {
+        received.push(message.text);
+      });
+
+      await h.deliverMessage({ roomId: "direct-alice", personId: ALICE.id, text: "first" });
+      await h.deliverMessage({ roomId: "direct-alice", personId: ALICE.id, text: "second" });
+
+      expect(received).toEqual(["first", "second"]);
+      expect(writes).toEqual([`webex:dm-room:${ALICE.id}`, `webex:dm-room:${ALICE.id}`]);
+      expect(await h.state.get(`webex:dm-room:${ALICE.id}`)).toBe("direct-alice");
+      expect(h.logger.entries.filter((entry) => entry.level === "warn").map((entry) => entry.message)).toContain(
+        "Could not store Webex DM room in Chat state"
+      );
+    });
+
+    it("refreshes the stored DM room once a day for an active DM", async () => {
+      h.api.addRoom({ id: "direct-alice", type: "direct" });
+      const set = vi.spyOn(h.state, "set");
+      const dmRoomWrites = () => set.mock.calls.filter(([key]) => key === `webex:dm-room:${ALICE.id}`).length;
+      const start = Date.now();
+      const now = vi.spyOn(Date, "now").mockReturnValue(start);
+
+      await h.deliverMessage({ roomId: "direct-alice", personId: ALICE.id, text: "one" });
+      await h.deliverMessage({ roomId: "direct-alice", personId: ALICE.id, text: "two" });
+      expect(dmRoomWrites()).toBe(1);
+
+      now.mockReturnValue(start + 25 * 60 * 60 * 1000);
+      await h.deliverMessage({ roomId: "direct-alice", personId: ALICE.id, text: "next day" });
+      expect(dmRoomWrites()).toBe(2);
+      now.mockRestore();
+    });
+
+    it("lists a DM channel as the one thread openDM() names", async () => {
+      await h.init();
+      const threadId = await h.adapter.openDM(BOB.id);
+      await h.adapter.postMessage(threadId, "first");
+      const roomId = h.api.directRoomFor(BOB.id)?.id as string;
+      h.api.addMessage({ roomId, personId: BOB.id, text: "second" });
+      h.api.addMessage({ roomId, personId: BOB.id, text: "third" });
+
+      for (const channelId of [
+        h.adapter.channelIdFromThreadId(threadId),
+        h.adapter.channelIdFromThreadId(h.adapter.encodeThreadId({ roomId, rootMessageId: "root" })),
+      ]) {
+        const { threads, nextCursor } = await h.adapter.listThreads(channelId);
+        expect(threads).toHaveLength(1);
+        expect(threads[0]).toMatchObject({ id: threadId, replyCount: 2 });
+        expect(threads[0]?.rootMessage.text).toBe("first");
+        expect(threads[0]?.lastReplyAt).toBeInstanceOf(Date);
+        expect(nextCursor).toBeUndefined();
+      }
     });
 
     it("still accepts room-based DM thread IDs from before 0.3", async () => {

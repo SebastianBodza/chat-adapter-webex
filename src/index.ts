@@ -61,6 +61,7 @@ const DM_ROOT_SENTINEL = "root";
 const DM_ROOM_PREFIX = "dm:";
 const AUTHOR_LOOKUP_BATCH = 5;
 const DM_MAPPING_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const DM_MAPPING_REFRESH_MS = 24 * 60 * 60 * 1000;
 const EMOJI_PLACEHOLDER_REGEX = /\{\{emoji:([a-z0-9_]+)\}\}/gi;
 const HMAC_SHA1_HEX_LENGTH = 40;
 const MAX_WEBEX_PAGE_SIZE = 100;
@@ -112,6 +113,8 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
   private readonly dmRoomCache = new Map<string, string>();
   /** DM room ID → the person on the other side of the bot. */
   private readonly dmPersonCache = new Map<string, string>();
+  /** When this instance last wrote each person's DM room to Chat state. */
+  private readonly dmRoomPersisted = new Map<string, { at: number; roomId: string }>();
 
   constructor(config: WebexAdapterConfig) {
     this.botToken = config.botToken;
@@ -1055,6 +1058,13 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
       () => true
     );
 
+    const isDirect =
+      roomId.startsWith(DM_ROOM_PREFIX) ||
+      this.isDirectRoom({ roomId: resolvedRoomId, roomType: recent[0]?.roomType });
+    if (isDirect) {
+      return this.listDmThread(roomId, resolvedRoomId, recent, options);
+    }
+
     const roots = new Map<string, WebexMessage>();
     const replyCount = new Map<string, number>();
     const lastActivity = new Map<string, Date>();
@@ -1112,6 +1122,45 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
       threads,
       nextCursor:
         startIndex + limit < sortedRoots.length ? selected.at(-1)?.id : undefined,
+    };
+  }
+
+  /**
+   * A DM has no Webex threads: the whole conversation is the one thread that
+   * openDM() names, rooted at its oldest message.
+   */
+  private async listDmThread(
+    roomId: string,
+    resolvedRoomId: string,
+    newestFirst: WebexMessage[],
+    options: ListThreadsOptions
+  ): Promise<ListThreadsResult<WebexMessage>> {
+    const oldest = newestFirst.at(-1);
+    if (!oldest || options.cursor) {
+      return { threads: [] };
+    }
+
+    const personId = roomId.startsWith(DM_ROOM_PREFIX)
+      ? roomId.slice(DM_ROOM_PREFIX.length)
+      : this.dmPersonCache.get(resolvedRoomId) ??
+        newestFirst.map((message) => this.otherPerson(message.personId)).find(Boolean);
+    const threadId = personId
+      ? this.dmThreadId(personId)
+      : this.encodeThreadId({ roomId: resolvedRoomId, rootMessageId: DM_ROOT_SENTINEL });
+
+    await this.loadAuthors([oldest]);
+    const replies = newestFirst.length - 1;
+    return {
+      threads: [
+        {
+          id: threadId,
+          rootMessage: this.parseWebexMessage(oldest, threadId),
+          replyCount: replies,
+          lastReplyAt: replies
+            ? this.parseCreatedAt(newestFirst[0]?.created)
+            : undefined,
+        },
+      ],
     };
   }
 
@@ -1463,15 +1512,40 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     return this.getDmRoom(personId);
   }
 
+  /**
+   * Remembers a person's DM room. The mapping comes from Webex, so it is cached
+   * here even if Chat state is unavailable. It is persisted for other instances
+   * when new, when the room changed, or once a day to keep its TTL fresh for an
+   * active DM. A failed write is logged and retried next time: it must not
+   * drop the message being handled.
+   */
   private async setDmRoom(personId: string, roomId: string): Promise<void> {
-    const known = this.dmRoomCache.get(personId) === roomId;
     this.dmRoomCache.set(personId, roomId);
     this.dmPersonCache.set(roomId, personId);
     this.roomTypeCache.set(roomId, "direct");
-    if (this.chat && !known) {
+    if (!this.chat) {
+      return;
+    }
+
+    const persisted = this.dmRoomPersisted.get(personId);
+    const now = Date.now();
+    if (
+      persisted?.roomId === roomId &&
+      now - persisted.at < DM_MAPPING_REFRESH_MS
+    ) {
+      return;
+    }
+
+    try {
       await this.chat
         .getState()
         .set(`webex:dm-room:${personId}`, roomId, DM_MAPPING_TTL_MS);
+      this.dmRoomPersisted.set(personId, { roomId, at: now });
+    } catch (error) {
+      this.logger.warn("Could not store Webex DM room in Chat state", {
+        personId,
+        error,
+      });
     }
   }
 
