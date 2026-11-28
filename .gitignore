@@ -4,3 +4,8 @@ coverage
 .vitest
 *.tsbuildinfo
 
+
+# Real-Webex e2e credentials (see .env.example)
+.env
+.env.*
+!.env.example

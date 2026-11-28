@@ -494,6 +494,44 @@ describe("handleWebhook", () => {
 });
 
 describe("api operations", () => {
+  it("names every author of a history page, looking each person up once", async () => {
+    const fetchMock = vi.mocked(fetch);
+    const authors = Array.from({ length: 7 }, (_, index) => `person-${index}`);
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      const person = url.match(/\/people\/([^/?]+)$/)?.[1];
+      if (person) {
+        return jsonResponse({ id: person, displayName: `Name of ${person}`, emails: [`${person}@example.com`], type: "person" });
+      }
+      if (url.includes("/messages?") && !url.includes("beforeMessage")) {
+        return jsonResponse({
+          items: [...authors, ...authors].map((personId, index) => ({
+            id: `m-${index}`,
+            roomId: "room-1",
+            parentId: "root-1",
+            personId,
+            personEmail: `${personId}@example.com`,
+            text: `hi ${index}`,
+            created: "2026-02-24T20:00:00.000Z",
+          })),
+        });
+      }
+      return jsonResponse({ items: [] });
+    });
+
+    const adapter = createWebexAdapter({ botToken: "token", botUserId: "bot", logger: mockLogger });
+    const threadId = adapter.encodeThreadId({ roomId: "room-1", rootMessageId: "root-1" });
+    const result = await adapter.fetchMessages(threadId, { limit: 50 });
+
+    expect(result.messages).toHaveLength(14);
+    for (const message of result.messages) {
+      expect(message.author.fullName).toBe(`Name of ${message.author.userId}`);
+    }
+    const lookups = fetchMock.mock.calls.map(([url]) => String(url)).filter((url) => url.includes("/people/"));
+    expect(lookups).toHaveLength(authors.length);
+    expect(new Set(lookups).size).toBe(authors.length);
+  });
+
   beforeEach(() => {
     vi.stubGlobal("fetch", vi.fn());
   });
@@ -708,7 +746,8 @@ describe("api operations", () => {
 
     expect(result.messages).toHaveLength(1);
     expect(result.messages[0]?.id).toBe("msg-1");
-    expect(fetchMock).toHaveBeenCalledTimes(21);
+    const messageCalls = fetchMock.mock.calls.filter(([url]) => String(url).includes("/messages"));
+    expect(messageCalls).toHaveLength(21);
   });
 
   it("scans backward history beyond 20 pages for sparse thread replies", async () => {
@@ -748,7 +787,8 @@ describe("api operations", () => {
 
     expect(result.messages).toHaveLength(1);
     expect(result.messages[0]?.id).toBe("p21-m0");
-    expect(fetchMock).toHaveBeenCalledTimes(21);
+    const messageCalls = fetchMock.mock.calls.filter(([url]) => String(url).includes("/messages"));
+    expect(messageCalls).toHaveLength(21);
   });
 
   it("retries room message listing with mentionedPeople=me after permission error", async () => {

@@ -1,6 +1,6 @@
 {
   "name": "@bitbasti/chat-adapter-webex",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Webex adapter for Chat SDK",
   "type": "module",
   "main": "./dist/index.js",
@@ -25,9 +25,11 @@
     "test": "vitest run --coverage",
     "test:unit": "vitest run src",
     "test:integration": "vitest run test/integration",
+    "test:e2e": "npm run build && npm run typecheck:e2e && vitest run --config vitest.e2e.config.ts",
+    "typecheck:e2e": "tsc -p tsconfig.e2e.json",
     "test:watch": "vitest",
     "check:package": "publint --strict",
-    "ci": "npm run lint && npm run typecheck && npm test && npm run build && npm run check:package",
+    "ci": "npm run lint && npm run typecheck && npm test && npm run build && npm run typecheck:e2e && npm run check:package",
     "clean": "rimraf dist coverage"
   },
   "peerDependencies": {
@@ -36,17 +38,17 @@
   "devDependencies": {
     "@chat-adapter/state-memory": "^4.45.0",
     "@eslint/js": "^10.0.1",
-    "@types/node": "^22.10.2",
-    "@vitest/coverage-v8": "^5.1.1",
+    "@types/node": "^22.20.7",
+    "@vitest/coverage-v8": "^5.1.2",
     "chat": "^4.15.0",
-    "eslint": "^10.15.0",
+    "eslint": "^10.16.0",
     "publint": "^0.3.25",
     "rimraf": "^6.1.4",
     "semver": "^7.8.6",
     "tsup": "^9.0.0",
-    "typescript": "^5.7.2",
-    "typescript-eslint": "^8.73.0",
-    "vitest": "^5.1.1"
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.74.0",
+    "vitest": "^5.1.2"
   },
   "repository": {
     "type": "git",

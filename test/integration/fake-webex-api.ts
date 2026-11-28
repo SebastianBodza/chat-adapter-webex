@@ -131,9 +131,8 @@ export class FakeWebexApi {
       id: message.id ?? this.nextId("msg"),
       created: message.created ?? this.tick(),
       roomType: room?.type,
+      // Like real Webex: messages name the author only by ID and email.
       personEmail: author?.emails?.[0],
-      personDisplayName: author?.displayName,
-      personType: author?.type,
       ...message,
     };
     this.messages.set(stored.id, stored);
@@ -391,7 +390,6 @@ export class FakeWebexApi {
       parentId,
       personId: this.bot.id,
       personEmail: this.bot.emails?.[0],
-      personType: "bot",
       markdown: typeof fields.markdown === "string" ? fields.markdown : undefined,
       text: typeof fields.text === "string" ? fields.text : undefined,
       attachments: Array.isArray(fields.attachments)

@@ -131,6 +131,52 @@ user would and runs the same integration suite against the built package. The
 an issue when a scheduled run fails, so new `chat` releases are noticed early
 without making unrelated PRs fail.
 
+### End-to-end tests against real Webex
+
+`npm run test:e2e` checks the released behaviour end to end before a release.
+Nothing is mocked: it builds the package, runs the built `dist/` inside a real
+`Chat`, registers real webhooks that reach a local server through a public
+tunnel, and plays the human side with a real Webex user.
+
+```bash
+cp .env.example .env    # fill in WEBEX_BOT_TOKEN and WEBEX_USER_TOKEN
+npm run test:e2e
+```
+
+You need:
+
+- a test bot token (`WEBEX_BOT_TOKEN`);
+- a token of a real Webex user who is not the bot (`WEBEX_USER_TOKEN`); a
+  personal access token from
+  [developer.webex.com](https://developer.webex.com/docs/getting-started)
+  works for 12 hours;
+- a public URL: either [ngrok](https://ngrok.com/download) installed and
+  authenticated (the suite starts it), or `WEBEX_E2E_PUBLIC_URL` pointing at
+  `WEBEX_E2E_PORT` on this machine.
+
+The suite creates a group space with the bot and the user (or uses
+`WEBEX_E2E_ROOM_ID`), registers `messages` and `attachmentActions` webhooks
+with a random secret, and removes the webhooks afterwards. A space it created
+is deleted. An existing `WEBEX_E2E_ROOM_ID` space is never deleted; instead the
+suite deletes the messages the bot or the user posted there (or in their DM)
+since the run started, so use a space nobody else posts in as either account.
+It looks at the newest 200 messages of the space and one page of the DM, so a
+very long run can leave older messages behind. `WEBEX_E2E_KEEP=1` keeps the messages
+(and a created space) for inspection.
+
+| File | Covers |
+| --- | --- |
+| `messaging.e2e.ts` | identity discovery, mentions, thread replies, subscriptions, own-message filtering, markdown / emoji / AST / card posts, edits (text ↔ card, thread replies, the 10-edit limit), deletes, streaming, typing, reactions |
+| `direct-messages.e2e.ts` | DMs to the bot, replies, `openDM`, editing and deleting in a DM, DM history |
+| `cards-and-modals.e2e.ts` | button and select actions, modal open / submit / validation errors / update / cancel |
+| `files.e2e.ts` | bot uploads, user uploads fetched by the bot, edit and multi-file rejections |
+| `history.e2e.ts` | `fetchMessage`, thread and channel pages in both directions, `listThreads`, `fetchThread`, `fetchChannelInfo` |
+| `errors-security.e2e.ts` | webhook signature checks on the public endpoint, auth and not-found errors |
+| `full-journey.e2e.ts` | one conversation end to end: formatted mention, subscribe, card, button, modal (errors, submit), streamed reply, subscribed follow-up, edit, history, unsubscribe, DM hand-off with a file, delete |
+
+In group spaces, a bot receives only the messages that mention it and can
+list only those, so every message the user writes there mentions the bot.
+
 ## License
 
 MIT
