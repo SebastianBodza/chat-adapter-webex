@@ -60,6 +60,7 @@ const DEFAULT_WEBEX_BASE_URL = "https://webexapis.com/v1";
 const DM_ROOT_SENTINEL = "root";
 const DM_ROOM_PREFIX = "dm:";
 const AUTHOR_LOOKUP_BATCH = 5;
+const BOT_IDENTITY_RETRY_MS = 60 * 1000;
 const DM_MAPPING_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const DM_MAPPING_REFRESH_MS = 24 * 60 * 60 * 1000;
 const EMOJI_PLACEHOLDER_REGEX = /\{\{emoji:([a-z0-9_]+)\}\}/gi;
@@ -115,6 +116,9 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
   private readonly dmPersonCache = new Map<string, string>();
   /** When this instance last wrote each person's DM room to Chat state. */
   private readonly dmRoomPersisted = new Map<string, { at: number; roomId: string }>();
+  /** When this instance last asked Webex for the bot's identity, and the request in flight. */
+  private botIdentityAttemptAt?: number;
+  private botIdentityRequest?: Promise<void>;
 
   constructor(config: WebexAdapterConfig) {
     this.botToken = config.botToken;
@@ -135,11 +139,41 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
 
   async initialize(chat: ChatInstance): Promise<void> {
     this.chat = chat;
+    await this.ensureBotIdentity();
+  }
 
+  /**
+   * Learns the bot's own person ID from `/people/me`, unless it was configured.
+   * The adapter needs it to drop its own messages (Webex sends webhooks for
+   * them too) and to tell who the other person in a DM is. If the lookup
+   * fails, webhooks retry it at most once a minute, so a brief outage at
+   * startup doesn't leave the bot answering itself until it restarts, and a
+   * long one doesn't add a request to every webhook. Concurrent callers share
+   * one request.
+   */
+  private async ensureBotIdentity(): Promise<void> {
     if (this._botUserId) {
       return;
     }
+    if (this.botIdentityRequest) {
+      return this.botIdentityRequest;
+    }
+    const now = Date.now();
+    if (
+      this.botIdentityAttemptAt !== undefined &&
+      now - this.botIdentityAttemptAt < BOT_IDENTITY_RETRY_MS
+    ) {
+      return;
+    }
 
+    this.botIdentityAttemptAt = now;
+    this.botIdentityRequest = this.fetchBotIdentity().finally(() => {
+      this.botIdentityRequest = undefined;
+    });
+    return this.botIdentityRequest;
+  }
+
+  private async fetchBotIdentity(): Promise<void> {
     try {
       const me = await this.webexRequest<WebexPerson>("/people/me", {
         method: "GET",
@@ -184,6 +218,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
 
     const processTask = (async () => {
       try {
+        await this.ensureBotIdentity();
         if (payload.resource === "messages" && payload.event === "created") {
           await this.handleMessageCreatedWebhook(payload, options);
         } else if (

@@ -50,7 +50,7 @@ bot.onNewMention(async (thread, message) => {
 | `webhookSecret` | `string` | `WEBEX_WEBHOOK_SECRET` | Shared secret for verifying webhook signatures |
 | `baseUrl` | `string` | `"https://webexapis.com/v1"` | Webex API base URL |
 | `userName` | `string` | `"webex-bot"` | Bot display name (overridden by the bot's Webex profile on initialization) |
-| `botUserId` | `string` | Auto-detected via `/people/me` | Webex person ID of the bot (skips the `/people/me` call if provided) |
+| `botUserId` | `string` | Auto-detected via `/people/me` | Webex person ID of the bot (skips the `/people/me` call if provided). If the lookup fails at startup, webhooks retry it at most once a minute |
 | `logger` | `Logger` | `ConsoleLogger` | Custom logger instance |
 
 ## Platform setup

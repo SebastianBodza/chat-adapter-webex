@@ -8,6 +8,10 @@
 
   **Migration:** incoming DMs used to be threaded by the Webex room ID, and their channel ID came from that room too. Thread and channel state stored under those IDs, such as subscriptions to a DM, isn't found under the new IDs; subscribe again from the next message. Room-based DM thread IDs you saved still work for posting, editing and history. DM thread IDs now name the person, not the bot's room, so bots that share one state store need separate `keyPrefix`es.
 
+### Patch Changes
+
+- If the bot's `/people/me` lookup failed at startup, the adapter never asked again, so it couldn't recognize its own messages until it restarted (Webex sends webhooks for them too) and could answer itself. Webhooks now retry the lookup, at most once a minute and with one request shared by concurrent webhooks. Until it succeeds, DMs keep their room-based thread IDs instead of being filed under the bot.
+
 ## 0.2.0
 
 ### Minor Changes
