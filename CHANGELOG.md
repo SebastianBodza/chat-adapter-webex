@@ -9,7 +9,8 @@
 
 ### Patch Changes
 
-- `editMessage` and modal updates now send the `roomId` that Webex requires on `PUT /messages/{id}`. A 400 on an edit becomes a `ValidationError` that keeps Webex's reason, such as the 10-edit limit (#8, #23).
+- `editMessage` now sends the `roomId` that Webex requires on `PUT /messages/{id}`. A 400 on an edit becomes a `ValidationError` that keeps Webex's reason, such as the 10-edit limit (#8, #23).
+- Message authors now get their display name and bot flag from Webex's `/people` API (cached per person). Webex message objects carry neither, so `author.fullName` used to be the email and `author.isBot` was `false` even for the bot's own messages.
 - New real-Webex end-to-end suite (`npm run test:e2e`) that runs the built package against webexapis.com, including a full conversation journey across mentions, cards, modals, streaming, subscriptions, history, DMs and files.
 - Development: TypeScript 6, plus updated vitest, eslint and typescript-eslint.
 

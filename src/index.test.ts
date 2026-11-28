@@ -708,7 +708,8 @@ describe("api operations", () => {
 
     expect(result.messages).toHaveLength(1);
     expect(result.messages[0]?.id).toBe("msg-1");
-    expect(fetchMock).toHaveBeenCalledTimes(21);
+    const messageCalls = fetchMock.mock.calls.filter(([url]) => String(url).includes("/messages"));
+    expect(messageCalls).toHaveLength(21);
   });
 
   it("scans backward history beyond 20 pages for sparse thread replies", async () => {
@@ -748,7 +749,8 @@ describe("api operations", () => {
 
     expect(result.messages).toHaveLength(1);
     expect(result.messages[0]?.id).toBe("p21-m0");
-    expect(fetchMock).toHaveBeenCalledTimes(21);
+    const messageCalls = fetchMock.mock.calls.filter(([url]) => String(url).includes("/messages"));
+    expect(messageCalls).toHaveLength(21);
   });
 
   it("retries room message listing with mentionedPeople=me after permission error", async () => {

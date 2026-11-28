@@ -15,6 +15,16 @@ export interface E2EEnv {
 
 let loaded = false;
 
+function positiveInt(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new Error(`${name} must be a positive integer, got "${raw}"`);
+  }
+  return value;
+}
+
 export function readEnv(): E2EEnv {
   const envFile = new URL("../../.env", import.meta.url);
   if (!loaded && existsSync(envFile)) {
@@ -34,8 +44,8 @@ export function readEnv(): E2EEnv {
     userToken: process.env.WEBEX_USER_TOKEN as string,
     roomId: process.env.WEBEX_E2E_ROOM_ID || undefined,
     publicUrl: process.env.WEBEX_E2E_PUBLIC_URL?.replace(/\/+$/, "") || undefined,
-    port: Number(process.env.WEBEX_E2E_PORT || 8787),
-    timeoutMs: Number(process.env.WEBEX_E2E_TIMEOUT_MS || 60_000),
+    port: positiveInt("WEBEX_E2E_PORT", 8787),
+    timeoutMs: positiveInt("WEBEX_E2E_TIMEOUT_MS", 60_000),
     keep: process.env.WEBEX_E2E_KEEP === "1",
   };
 }

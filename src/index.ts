@@ -228,6 +228,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
       roomId: message.roomId,
       rootMessageId,
     });
+    await this.loadAuthors([message]);
     const parsedMessage = this.parseWebexMessage(message, threadId);
 
     this.chat?.processMessage(this, threadId, parsedMessage, options);
@@ -838,6 +839,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
         roomId,
         rootMessageId: root,
       });
+      await this.loadAuthors([message]);
       return this.parseWebexMessage(message, derivedThreadId);
     } catch (error) {
       if (error instanceof ResourceNotFoundError) {
@@ -957,6 +959,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
 
     const selected = matched.slice(0, limit);
     const chronological = [...selected].reverse();
+    await this.loadAuthors(chronological);
     const messages = chronological.map((message) =>
       this.parseWebexMessage(message, threadId)
     );
@@ -988,6 +991,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     }
 
     const selected = chronological.slice(startIndex, startIndex + limit);
+    await this.loadAuthors(selected);
     const messages = selected.map((message) =>
       this.parseWebexMessage(message, threadId)
     );
@@ -1091,6 +1095,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     }
 
     const selected = sortedRoots.slice(startIndex, startIndex + limit);
+    await this.loadAuthors(selected);
 
     const threads: ThreadSummary<WebexMessage>[] = selected.map((root) => {
       const threadId = this.encodeThreadId({
@@ -1292,14 +1297,17 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     threadId: string
   ): Message<WebexMessage> {
     const text = raw.markdown || raw.text || "";
+    // Webex message objects carry no display name or person type; both come
+    // from the person, which loadAuthors() puts in the cache before parsing.
+    const person = raw.personId ? this.personCache.get(raw.personId) : undefined;
+    const displayName =
+      raw.personDisplayName || person?.displayName || person?.nickName;
     const fullName =
-      raw.personDisplayName ||
-      raw.personEmail ||
-      raw.personId ||
-      "unknown";
+      displayName || raw.personEmail || raw.personId || "unknown";
     const userName = raw.personEmail
       ? this.emailToUserName(raw.personEmail)
-      : raw.personDisplayName || raw.personId || "unknown";
+      : displayName || raw.personId || "unknown";
+    const isMe = Boolean(raw.personId) && raw.personId === this._botUserId;
 
     const attachments: Attachment[] = (raw.files || []).map((url) =>
       this.createFileAttachment(url)
@@ -1315,8 +1323,8 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
         userId: raw.personId || "unknown",
         userName,
         fullName,
-        isBot: raw.personType === "bot",
-        isMe: raw.personId === this._botUserId,
+        isBot: raw.personType === "bot" || person?.type === "bot" || isMe,
+        isMe,
       },
       metadata: {
         dateSent: this.parseCreatedAt(raw.created),
@@ -1508,6 +1516,17 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
       }
       throw error;
     }
+  }
+
+  /** Caches the authors of `messages` so parseWebexMessage can name them. */
+  private async loadAuthors(messages: WebexMessage[]): Promise<void> {
+    const personIds = new Set<string>();
+    for (const message of messages) {
+      if (message.personId && !message.personDisplayName) {
+        personIds.add(message.personId);
+      }
+    }
+    await Promise.all([...personIds].map((personId) => this.getPerson(personId)));
   }
 
   private async getPerson(personId: string): Promise<WebexPerson | undefined> {

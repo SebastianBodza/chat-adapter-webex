@@ -8,7 +8,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
-import { createWebexAdapter, type WebexAdapter } from "@bitbasti/chat-adapter-webex";
+import { AdapterRateLimitError, createWebexAdapter, type WebexAdapter } from "@bitbasti/chat-adapter-webex";
 import { createMemoryState } from "@chat-adapter/state-memory";
 import {
   type ActionEvent,
@@ -151,6 +151,7 @@ export async function startLiveBot(): Promise<LiveBot> {
       res.writeHead(response.status, Object.fromEntries(response.headers));
       res.end(await response.text());
     } catch (error) {
+      webhookResponses.push(500);
       res.writeHead(500);
       res.end(String(error));
     }
@@ -308,4 +309,35 @@ export function pressButton(
     throw new Error(`Card ${message.id} has no button "${title}" (has: ${actions.map((a) => a.title).join(", ")})`);
   }
   return bot.user.submitCard(message.id, { ...action.data, ...inputs });
+}
+
+/**
+ * Wraps `target` so its async methods wait out Webex rate limits
+ * (`AdapterRateLimitError`, honouring `retry-after`) and retry, up to 3 times;
+ * synchronous methods pass through unchanged.
+ * The history tests list a lot late in the suite, when the bot's quota runs low.
+ */
+export function patient<T extends object>(target: T): T {
+  return new Proxy(target, {
+    get(object, property, receiver) {
+      const value = Reflect.get(object, property, receiver);
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => {
+        const first: unknown = value.apply(object, args);
+        if (!(first instanceof Promise)) return first;
+        const retry = async (pending: Promise<unknown>, attempt: number): Promise<unknown> => {
+          try {
+            return await pending;
+          } catch (error) {
+            if (!(error instanceof AdapterRateLimitError) || attempt >= 3) throw error;
+            const waitMs = ((error.retryAfter ?? 30) + 1) * 1000;
+            console.warn(`[e2e] Webex rate limit, retrying ${String(property)} in ${waitMs / 1000}s`);
+            await new Promise((resolve) => setTimeout(resolve, waitMs));
+            return retry(value.apply(object, args) as Promise<unknown>, attempt + 1);
+          }
+        };
+        return retry(first, 0);
+      };
+    },
+  });
 }

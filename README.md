@@ -156,8 +156,10 @@ You need:
 
 The suite creates a group space with the bot and the user (or uses
 `WEBEX_E2E_ROOM_ID`), registers `messages` and `attachmentActions` webhooks
-with a random secret, and removes the webhooks, the space and the messages
-it posted afterwards (`WEBEX_E2E_KEEP=1` keeps them for inspection).
+with a random secret, and removes the webhooks afterwards. A space it created
+is deleted; in an existing `WEBEX_E2E_ROOM_ID` space only the messages the run
+posted are deleted, never the space. `WEBEX_E2E_KEEP=1` keeps the messages
+(and a created space) for inspection.
 
 | File | Covers |
 | --- | --- |
@@ -167,9 +169,10 @@ it posted afterwards (`WEBEX_E2E_KEEP=1` keeps them for inspection).
 | `files.e2e.ts` | bot uploads, user uploads fetched by the bot, edit and multi-file rejections |
 | `history.e2e.ts` | `fetchMessage`, thread and channel pages in both directions, `listThreads`, `fetchThread`, `fetchChannelInfo` |
 | `errors-security.e2e.ts` | webhook signature checks on the public endpoint, auth and not-found errors |
+| `full-journey.e2e.ts` | one conversation end to end: formatted mention, subscribe, card, button, modal (errors, submit), streamed reply, subscribed follow-up, edit, history, unsubscribe, DM hand-off with a file, delete |
 
-In group spaces Webex only sends a bot, and only lets it list, messages that
-mention it, so every message the user writes there mentions the bot.
+In group spaces, a bot receives only the messages that mention it and can
+list only those, so every message the user writes there mentions the bot.
 
 ## License
 

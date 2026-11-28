@@ -54,7 +54,12 @@ export class WebexClient {
       body: body === undefined ? undefined : isForm ? body : JSON.stringify(body),
     });
     const text = await response.text();
-    const parsed = text ? (JSON.parse(text) as Record<string, unknown>) : undefined;
+    let parsed: Record<string, unknown> | undefined;
+    try {
+      parsed = text ? (JSON.parse(text) as Record<string, unknown>) : undefined;
+    } catch {
+      if (response.ok) throw new Error(`Webex ${response.status} returned non-JSON for ${method} ${path}`);
+    }
     if (!response.ok) {
       throw new WebexApiError(
         response.status,

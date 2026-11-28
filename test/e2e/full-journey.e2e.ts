@@ -9,7 +9,8 @@
  *     errors), then fills it in; the bot streams a summary into the thread.
  *  4. A follow-up reaches the subscribed handler; the bot edits its reply.
  *  5. The bot reads the whole conversation back (thread history, thread list,
- *     thread info).
+ *     thread info). In group spaces Webex lets a bot list only the messages
+ *     that mention it, so its own replies are fetched by ID instead.
  *  6. The bot unsubscribes; the next mention in the thread is a new mention,
  *     and the bot moves the conversation to a DM with a file.
  *  7. The user downloads the file and answers in the DM.
@@ -199,21 +200,29 @@ describe("full journey", () => {
   });
 
   it("5. the bot reads the conversation back", async () => {
-    const history = await bot.adapter.fetchMessages(threadId, { limit: 50 });
-    const ids = history.messages.map((m) => m.id);
-    const expected = [root.id, card.id, approval.id, summary.id, followUp.id, status?.id ?? ""];
-    for (const id of expected) expect(ids).toContain(id);
-    expect(expected.map((id) => ids.indexOf(id))).toEqual([...expected.map((id) => ids.indexOf(id))].sort((a, b) => a - b));
+    // Webex's mention-filtered listing can lag a few seconds behind new messages.
+    const history = await eventually(
+      async () => {
+        const page = await bot.adapter.fetchMessages(threadId, { limit: 50 });
+        return page.messages.length >= 2 ? page : undefined;
+      },
+      { timeoutMs: bot.ctx.timeoutMs, intervalMs: 3000, what: "the thread history to include the follow-up" }
+    );
+    expect(history.messages.map((m) => m.id)).toEqual([root.id, followUp.id]);
+    expect(history.messages[0]?.author).toMatchObject({ userId: bot.ctx.user.id, fullName: bot.ctx.user.name, isBot: false });
 
-    const edited = history.messages.find((m) => m.id === status?.id);
+    for (const own of [card, approval, summary]) {
+      const fetched = await bot.adapter.fetchMessage(threadId, own.id);
+      expect(fetched?.author).toMatchObject({ userId: bot.ctx.bot.id, isMe: true, isBot: true });
+    }
+    const edited = await bot.adapter.fetchMessage(threadId, status?.id ?? "");
     expect(edited?.text).toContain("resolved");
-    expect(edited?.author).toMatchObject({ isMe: true, isBot: true });
 
     const channelId = bot.adapter.channelIdFromThreadId(threadId);
     const { threads } = await bot.adapter.listThreads(channelId, { limit: 50 });
     const listed = threads.find((candidate) => candidate.rootMessage.id === root.id);
     expect(listed?.id).toBe(threadId);
-    expect(listed?.replyCount).toBeGreaterThanOrEqual(expected.length - 1);
+    expect(listed?.replyCount).toBe(1);
 
     const info = await bot.adapter.fetchThread(threadId);
     expect(info).toMatchObject({ id: threadId, channelId, isDM: false });
@@ -266,7 +275,20 @@ describe("full journey", () => {
     const thanks = await bot.user.sendMessage({ toPersonId: bot.ctx.bot.id, markdown: `thanks! ${t}` });
     const { thread } = await bot.waitFor("direct", (e) => e.message.id === thanks.id, "the DM answer");
     expect(thread.isDM).toBe(true);
-    expect(thread.id).toBe(dmThreadId);
+    // openDM() names the DM by person and incoming DMs name it by room, so the
+    // two thread IDs differ; both must still reach the same Webex conversation.
+    const welcome = await eventually(
+      async () => {
+        const { items } = await bot.user.request<{ items: WebexMessageInfo[] }>(
+          "GET",
+          `/messages/direct?personId=${encodeURIComponent(bot.ctx.bot.id)}`
+        );
+        return items.find((m) => m.personId === bot.ctx.bot.id && m.text === `you're welcome ${t}`);
+      },
+      { timeoutMs: bot.ctx.timeoutMs, what: "the reply in the DM" }
+    );
+    expect(welcome.roomId).toBe(dm.roomId);
+    expect(thanks.roomId).toBe(dm.roomId);
 
     const history = await bot.adapter.fetchMessages(dmThreadId ?? "", { limit: 10 });
     expect(history.messages.map((m) => m.id)).toEqual(expect.arrayContaining([dm.id, thanks.id]));
