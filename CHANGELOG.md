@@ -1,12 +1,20 @@
-# @chat-adapter/webex
+# @bitbasti/chat-adapter-webex
 
-## 4.14.0
+## 0.2.0
+
+### Minor Changes
+
+- The adapter no longer depends on `@chat-adapter/shared`. Every release of that package pins an exact `chat` version, so apps on any other `chat` version got a second, nested copy of `chat`. The error classes are now exported from this package with the same names, codes and fields: `AdapterError`, `AdapterRateLimitError`, `AuthenticationError`, `NetworkError`, `PermissionError`, `ResourceNotFoundError` and `ValidationError` (#11, #26).
+- When a modal submit returns `{ action: "update" }`, the updated form is now posted as a new card in the same thread (same `viewId`) and the old card is deleted. Webex clients send no submit from a card that was edited in place (#9, #24).
+
+### Patch Changes
+
+- `editMessage` and modal updates now send the `roomId` that Webex requires on `PUT /messages/{id}`. A 400 on an edit becomes a `ValidationError` that keeps Webex's reason, such as the 10-edit limit (#8, #23).
+- New real-Webex end-to-end suite (`npm run test:e2e`) that runs the built package against webexapis.com, including a full conversation journey across mentions, cards, modals, streaming, subscriptions, history, DMs and files.
+- Development: TypeScript 6, plus updated vitest, eslint and typescript-eslint.
+
+## 0.1.0
 
 ### Minor Changes
 
 - Initial Webex adapter release.
-
-### Patch Changes
-
-- chat@4.14.0
-- @chat-adapter/shared@4.14.0
