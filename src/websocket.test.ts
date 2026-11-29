@@ -194,6 +194,43 @@ describe("WebexMercury", () => {
     await expect(started).rejects.toThrow(/stopped/);
   });
 
+  it("ignores frames that aren't objects", async () => {
+    const { m, sockets, events } = setup(async (url) => (url.includes("/devices") ? device() : new Response("", { status: 404 })));
+    const started = m.start();
+    await flush();
+    sockets[0].open();
+    sockets[0].receive(null);
+    sockets[0].receive(42);
+    sockets[0].receive({ id: "b1", data: { eventType: "mercury.buffer_state" } });
+    await started;
+    expect(events).toEqual([]);
+    await m.stop();
+  });
+
+  it("stop waits for an event that is still being resolved", async () => {
+    let release!: () => void;
+    const { m, sockets, events } = setup(async (url) => {
+      if (url.includes("/devices")) return device();
+      if (url.includes(`/messages/${MSG_UUID}`)) {
+        await new Promise<void>((r) => (release = r));
+        return jsonResponse({ id: "REST-MSG-ID" });
+      }
+      return new Response(null, { status: 204 });
+    });
+    const started = m.start();
+    await flush();
+    sockets[0].open();
+    sockets[0].receive(activity("post"));
+    await started;
+    await flush();
+    const stopped = m.stop();
+    await flush();
+    expect(events).toEqual([]);
+    release();
+    await stopped;
+    expect(events).toHaveLength(1);
+  });
+
   it("rejects the start when Webex refuses the token", async () => {
     const { m, sockets } = setup(async () => new Response("", { status: 401 }));
     await expect(m.start()).rejects.toThrow(/401/);
@@ -371,6 +408,59 @@ describe("adapter websocket mode", () => {
     await Promise.all(tasks);
     expect(processMessage).toHaveBeenCalledTimes(1);
     await adapter.disconnect();
+  });
+
+  it("lets a redelivery through when handling failed", async () => {
+    let fail = true;
+    const fetchMock = stubWebex();
+    const base = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/messages/msg-1") && fail) return new Response("", { status: 503 });
+      return base(url, init);
+    });
+    const { adapter, processMessage, chat } = await makeAdapter();
+    await adapter.initialize(chat as never);
+    const tasks: Promise<unknown>[] = [];
+    const opts = { waitUntil: (t: Promise<unknown>) => void tasks.push(t) };
+    await adapter.handleWebhook(forwarded(event), opts);
+    await Promise.all(tasks);
+    expect(processMessage).not.toHaveBeenCalled();
+    fail = false;
+    await adapter.handleWebhook(forwarded(event), opts);
+    await Promise.all(tasks);
+    expect(processMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("doesn't connect when disconnected during the start", async () => {
+    stubWebex();
+    const { adapter, sockets, chat } = await makeAdapter({ mode: "websocket" });
+    const init = adapter.initialize(chat as never);
+    await adapter.disconnect();
+    await init;
+    await flush();
+    expect(sockets).toHaveLength(0);
+  });
+
+  it("listener retries a forward that fails with a server error", async () => {
+    const fetchMock = stubWebex();
+    const base = fetchMock.getMockImplementation()!;
+    let forwards = 0;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === "https://app.example/api/webhooks/webex") return ++forwards === 1 ? new Response("", { status: 502 }) : new Response("ok");
+      return base(url, init);
+    });
+    const { adapter, sockets, chat } = await makeAdapter();
+    await adapter.initialize(chat as never);
+    const tasks: Promise<unknown>[] = [];
+    const abort = new AbortController();
+    await adapter.startWebSocketListener({ waitUntil: (t) => void tasks.push(t) }, 60_000, abort.signal, "https://app.example/api/webhooks/webex");
+    await vi.waitFor(() => expect(sockets[0]?.readyState).toBe(1));
+    sockets[0].receive(activity("post"));
+    await vi.waitFor(() => expect(forwards).toBe(1));
+    // The listener stops only after the retry went through.
+    abort.abort();
+    await Promise.all(tasks);
+    expect(forwards).toBe(2);
   });
 
   it("listener needs waitUntil", async () => {

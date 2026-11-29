@@ -23,6 +23,7 @@ import type {
   FormattedContent,
   ListThreadsOptions,
   ListThreadsResult,
+  Lock,
   Logger,
   Message as ChatMessage,
   ModalElement,
@@ -257,6 +258,8 @@ export interface WebexForwardedWebSocketEvent {
 const WEBSOCKET_FORWARDING_HEADER = "x-webex-websocket-token";
 /** How long an event id from the websocket is remembered, so overlapping listeners handle it once. */
 const WEBSOCKET_DEDUPE_MS = 10 * 60 * 1000;
+const WEBSOCKET_FORWARD_ATTEMPTS = 3;
+const WEBSOCKET_FORWARD_RETRY_MS = 1000;
 
 export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
   readonly name = WEBEX_PREFIX;
@@ -289,6 +292,8 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
   private readonly mode: WebexAdapterMode;
   private readonly webSocketForwardingSecret: string;
   private mercury?: WebexMercury;
+  /** Bumped by `disconnect()`, so a start still looking up the org doesn't connect afterwards. */
+  private webSocketGeneration = 0;
 
   constructor(config: WebexAdapterConfig) {
     this.config = config;
@@ -312,9 +317,10 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
 
   async initialize(chat: ChatInstance): Promise<void> {
     this.chat = chat;
+    const generation = this.webSocketGeneration;
     await this.ensureBotIdentity();
     if (this.mode === "websocket") {
-      await this.startWebSocketMode();
+      await this.startWebSocketMode(generation);
     }
   }
 
@@ -418,10 +424,14 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     options?: WebhookOptions,
     source: "webhook" | "websocket" = "webhook"
   ): Promise<void> {
+    let claim: Lock | undefined | null;
     try {
       await this.ensureBotIdentity();
-      if (source === "websocket" && !(await this.firstDelivery(payload))) {
-        return;
+      if (source === "websocket") {
+        claim = await this.claimWebSocketEvent(payload);
+        if (claim === null) {
+          return;
+        }
       }
       if (payload.resource === "messages" && payload.event === "created") {
         await this.handleMessageCreatedWebhook(payload, options);
@@ -437,24 +447,33 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
         event: payload.event,
         error,
       });
+      // Let a redelivery or an overlapping listener try again.
+      if (claim) {
+        await this.chat
+          ?.getState()
+          .releaseLock(claim)
+          .catch(() => undefined);
+      }
     }
   }
 
   /**
-   * True the first time an event from the websocket is seen. Two listeners overlap (one cron run
-   * starts before the last one stops), and each has its own device, so both get every event.
+   * Claims an event from the websocket: `null` when another delivery already has it. Two
+   * listeners overlap (one cron run starts before the last one stops), and each has its own
+   * device, so both get every event. `undefined` when there is nothing to claim it with.
    */
-  private async firstDelivery(payload: WebexWebhookPayload): Promise<boolean> {
+  private async claimWebSocketEvent(
+    payload: WebexWebhookPayload
+  ): Promise<Lock | null | undefined> {
     const id = payload.data?.id;
     const state = this.chat?.getState();
     if (!(id && state)) {
-      return true;
+      return undefined;
     }
-    const lock = await state.acquireLock(
+    return state.acquireLock(
       `webex:websocket-event:${payload.resource}:${id}`,
       WEBSOCKET_DEDUPE_MS
     );
-    return lock !== null;
   }
 
   private async handleForwardedWebSocketEvent(
@@ -539,12 +558,15 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
    * reconnects with backoff). Events go through the same handling as webhooks. Called by
    * `initialize()`; resolves once connected, and rejects if Webex refuses the token.
    */
-  protected async startWebSocketMode(): Promise<void> {
-    if (this.mercury) {
+  protected async startWebSocketMode(
+    generation = this.webSocketGeneration
+  ): Promise<void> {
+    if (this.mercury || generation !== this.webSocketGeneration) {
       return;
     }
     await this.ensureBotOrg();
-    if (this.mercury) {
+    // disconnect() ran meanwhile, or another start won.
+    if (this.mercury || generation !== this.webSocketGeneration) {
       return;
     }
     const mercury = this.createMercury((event) =>
@@ -649,37 +671,56 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     }
   }
 
-  /** Posts one event to the webhook endpoint. Logs failures; never throws. */
+  /**
+   * Posts one event to the webhook endpoint. The event is acked to Webex already, so network
+   * errors, 429 and 5xx answers are retried (3 attempts in all); other failures are logged.
+   * Never throws.
+   */
   protected async forwardWebSocketEvent(
     webhookUrl: string,
     event: WebexForwardedWebSocketEvent
   ): Promise<void> {
-    try {
-      const response = await fetch(webhookUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          [WEBSOCKET_FORWARDING_HEADER]: this.webSocketForwardingSecret,
-        },
-        body: JSON.stringify(event),
-      });
-      if (!response.ok) {
+    for (let attempt = 1; ; attempt++) {
+      let retryable: boolean;
+      try {
+        const response = await fetch(webhookUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            [WEBSOCKET_FORWARDING_HEADER]: this.webSocketForwardingSecret,
+          },
+          body: JSON.stringify(event),
+        });
+        if (response.ok) {
+          return;
+        }
+        retryable = response.status === 429 || response.status >= 500;
         this.logger.error("Failed to forward websocket event", {
           resource: event.event.resource,
           status: response.status,
+          attempt,
           error: await response.text(),
         });
+      } catch (error) {
+        retryable = true;
+        this.logger.error("Error forwarding websocket event", {
+          resource: event.event.resource,
+          attempt,
+          error: String(error),
+        });
       }
-    } catch (error) {
-      this.logger.error("Error forwarding websocket event", {
-        resource: event.event.resource,
-        error: String(error),
-      });
+      if (!retryable || attempt >= WEBSOCKET_FORWARD_ATTEMPTS) {
+        return;
+      }
+      await new Promise((resolve) =>
+        setTimeout(resolve, WEBSOCKET_FORWARD_RETRY_MS * attempt)
+      );
     }
   }
 
   /** Closes the websocket (websocket mode) and deletes its device. No-op otherwise. */
   async disconnect(): Promise<void> {
+    this.webSocketGeneration++;
     const mercury = this.mercury;
     this.mercury = undefined;
     if (mercury) {

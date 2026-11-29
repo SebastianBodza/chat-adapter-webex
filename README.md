@@ -55,7 +55,7 @@ bot.onNewMention(async (thread, message) => {
 | `logger` | `Logger` | `ConsoleLogger` | Custom logger instance |
 | `mode` | `"webhook" \| "websocket"` | `"webhook"` | How events arrive: webhooks, or a websocket the bot opens to Webex (see [Websocket mode](#websocket-mode-no-public-url)) |
 | `webSocketForwardingSecret` | `string` | `WEBEX_WEBSOCKET_FORWARDING_SECRET`, else the bot token | Shared secret for events the websocket listener forwards to `handleWebhook` |
-| `devicesUrl` | `string` | The WDM host Webex's service catalog lists for the bot's org | Websocket: where the bot registers its device |
+| `devicesUrl` | `string` | `<wdm>/devices` on the WDM host Webex's service catalog lists for the bot's org | Websocket: the full device-registration URL, including `/devices` |
 | `deviceName` | `string` | `"chat-sdk-<userName>"` | Websocket: the device name Webex lists |
 | `createSocket` | `(url) => WebSocket` | global `WebSocket` | Websocket: opens the socket (tests, proxies) |
 
@@ -81,12 +81,16 @@ A bot that can't be reached from the internet (a laptop, a server behind a firew
 > **Not a documented Webex API.** Webex documents webhooks as the way bots receive events. This mode uses Webex's internal device registration (WDM) and event websocket (Mercury), the same path the Webex apps, the [webex-js-sdk](https://github.com/webex/webex-js-sdk) and the [`webex_bot`](https://github.com/fbradyirl/webex_bot) Python library use. It works with bot tokens today, but Webex can change it without notice. Use webhooks where you can expose a URL.
 
 ```ts
+import { Chat } from "chat";
+import { createMemoryState } from "@chat-adapter/state-memory";
+import { createWebexAdapter } from "@bitbasti/chat-adapter-webex";
+
 const bot = new Chat({
   userName: "mybot",
   adapters: {
     webex: createWebexAdapter({ botToken: process.env.WEBEX_BOT_TOKEN!, mode: "websocket" }),
   },
-  state,
+  state: createMemoryState(),
 });
 
 bot.onDirectMessage(async (thread, message) => {
@@ -100,6 +104,7 @@ await bot.shutdown(); // closes the socket and deletes the device
 
 - `initialize()` registers a device and connects; `chat.shutdown()` calls the adapter's `disconnect()`, which closes the socket and deletes the device. In websocket mode `handleWebhook` answers `405` to plain webhooks, as Slack's socket mode does.
 - Events on the socket are encrypted, so the adapter uses only their ids: it looks each message or card action up through Webex and handles it exactly like a webhook. Handlers, thread IDs, cards and modals are the same as with webhooks.
+- Events that are already acked when the connection closes are still handled before `disconnect()` returns.
 - The device is registered on the host Webex's service catalog lists for the bot's org (a device on another region's host connects but receives nothing). Set `devicesUrl` to override it.
 - Pings every 15 seconds keep the connection alive; a dropped connection reconnects with backoff (up to 30 s), and a device Webex no longer accepts is registered again.
 - Every connected device gets every event, so run one connection per bot token, and don't also register a webhook for the bot, or each message arrives twice.
@@ -146,7 +151,7 @@ export async function GET(request: Request) {
 }
 ```
 
-The 9-minute schedule overlaps the 10-minute listener, so there is no gap. While two listeners overlap, both get each event; the adapter handles each message and card action once (it remembers event ids in Chat state for 10 minutes), so use a shared state adapter such as Redis. Set `WEBEX_WEBSOCKET_FORWARDING_SECRET` to a random string; without it the bot token is the shared secret. Without `webhookUrl` the listener handles events itself, in the function that runs it.
+The 9-minute schedule overlaps the 10-minute listener, so there is no gap. While two listeners overlap, both get each event. The adapter handles each message and card action once by claiming its id in Chat state for 10 minutes; that works only when the webhook route's instances share a state adapter such as Redis (an in-memory state per instance doesn't deduplicate). A forward that fails with a network error, 429 or 5xx is retried twice, and the listener finishes its forwards before it stops. Set `WEBEX_WEBSOCKET_FORWARDING_SECRET` to a random string; without it the bot token is the shared secret. Without `webhookUrl` the listener handles events itself, in the function that runs it.
 
 ## Features
 

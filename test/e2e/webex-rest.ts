@@ -132,7 +132,9 @@ export class WebexClient {
   }
 
   async deleteDevice(url: string): Promise<void> {
-    await fetch(url, { method: "DELETE", headers: { authorization: `Bearer ${this.token}` } });
+    const response = await fetch(url, { method: "DELETE", headers: { authorization: `Bearer ${this.token}` } });
+    // 404: already gone.
+    if (!response.ok && response.status !== 404) throw new WebexApiError(response.status, "deleting device failed");
   }
 
   async download(url: string): Promise<{ bytes: Uint8Array; contentType: string | null; disposition: string | null }> {

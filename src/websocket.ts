@@ -106,6 +106,10 @@ export class WebexMercury {
   private pongTimer?: ReturnType<typeof setTimeout>;
   private retryTimer?: ReturnType<typeof setTimeout>;
   private firstConnect?: { resolve: () => void; reject: (e: unknown) => void };
+  /** Whether the current socket has received anything yet (resets the backoff once it has). */
+  private socketReady = false;
+  /** Events being resolved and handed on; `stop()` waits for them. */
+  private readonly inflight = new Set<Promise<void>>();
 
   constructor(options: MercuryOptions) {
     this.o = options;
@@ -128,7 +132,7 @@ export class WebexMercury {
     return ready;
   }
 
-  /** Closes the socket and removes the device from Webex. */
+  /** Closes the socket, waits for events already received, and removes the device from Webex. */
   async stop(): Promise<void> {
     this.stopped = true;
     clearTimeout(this.retryTimer);
@@ -138,6 +142,8 @@ export class WebexMercury {
     const s = this.socket;
     this.socket = undefined;
     if (s && s.readyState <= 1) s.close(1000, "bye");
+    // Received events are acked already, so finish handing them on before the caller moves on.
+    await Promise.allSettled([...this.inflight]);
     const device = this.device;
     this.device = undefined;
     if (device) {
@@ -231,11 +237,18 @@ export class WebexMercury {
       return this.retry();
     }
     this.socket = socket;
+    this.socketReady = false;
     socket.addEventListener("open", () => {
       socket.send(JSON.stringify({ id: randomUUID(), type: "authorization", data: { token: `Bearer ${this.o.token}` } }));
       this.startTimers(socket);
     });
-    socket.addEventListener("message", (ev) => void this.onMessage(socket, ev.data));
+    socket.addEventListener("message", (ev) => {
+      const task = this.onMessage(socket, ev.data).catch((error: unknown) =>
+        this.o.logger.error("Webex websocket: could not handle a frame", { error })
+      );
+      this.inflight.add(task);
+      void task.finally(() => this.inflight.delete(task));
+    });
     socket.addEventListener("error", () => this.o.logger.warn("Webex websocket error"));
     socket.addEventListener("close", (ev) => {
       if (this.socket !== socket) return;
@@ -282,15 +295,19 @@ export class WebexMercury {
     } catch {
       return;
     }
+    if (!msg || typeof msg !== "object") return;
     if (msg.type === "pong") {
       clearTimeout(this.pongTimer);
     }
     // Webex answers the authorization with a buffer-state event; any traffic shows the socket is up.
-    if (this.firstConnect) {
+    if (!this.socketReady) {
+      this.socketReady = true;
       this.attempt = 0;
+      this.o.logger.info("Webex websocket connected");
+    }
+    if (this.firstConnect) {
       this.firstConnect.resolve();
       this.firstConnect = undefined;
-      this.o.logger.info("Webex websocket connected");
     }
     if (msg.type === "pong") return;
     if (msg.id && socket.readyState === 1) socket.send(JSON.stringify({ type: "ack", messageId: msg.id }));
