@@ -1,5 +1,11 @@
 # @bitbasti/chat-adapter-webex
 
+## Unreleased
+
+### Minor Changes
+
+- Websocket mode: `startWebSocket()` receives messages and card actions over Webex's websocket (Mercury) instead of webhooks, so a bot needs no public URL. The adapter registers a device, authorizes and acks events, resolves each activity to its REST id and handles it exactly like a webhook. It pings every 15 seconds, reconnects with backoff, and registers a new device when Webex refuses the old one; `stopWebSocket()` closes it and deletes the device. New options `devicesUrl`, `deviceName` and `createSocket`; new exports `restId` and `uuidOf`. See "Without a public URL: websocket mode" in the README.
+
 ## 0.3.0
 
 ### Minor Changes
