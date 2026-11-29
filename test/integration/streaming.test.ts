@@ -36,6 +36,8 @@ describe("streamed replies", () => {
     const [reply] = h.api.botMessages();
     const expected = Array.from({ length: 60 }, (_, index) => `word${index}`).join(" ");
     expect((reply?.markdown ?? reply?.text ?? "").trim()).toBe(expected);
+    // Streamed, not buffered into one post: interim edits, within the limit.
+    expect(reply?.editCount ?? 0).toBeGreaterThan(0);
     expect(reply?.editCount ?? 0).toBeLessThanOrEqual(MAX_EDITS_PER_MESSAGE);
   });
 

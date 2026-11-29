@@ -54,6 +54,7 @@ describe("channel visibility", () => {
     expect(h.adapter.getChannelVisibility(threadId)).toBe("workspace");
     expect(h.api.requestsTo("GET", `/rooms/${PUBLIC_ROOM}`)).toHaveLength(1);
     expect(await h.state.get(`webex:room:${PUBLIC_ROOM}`)).toMatchObject({ type: "group", isPublic: true });
+    expect(seen).toHaveLength(2);
     if (seen[0] === undefined) {
       context.skip(); // this chat version has no thread.channelVisibility
     }
@@ -96,6 +97,48 @@ describe("channel visibility", () => {
     expect(second.h.api.requestsTo("GET", `/rooms/${PUBLIC_ROOM}`)).toHaveLength(0);
   });
 
+  it("keeps a space external when its room info is refreshed or expires", async () => {
+    const { h } = setUp();
+    await h.deliverMessage(mention(PRIVATE_ROOM, CAROL.id, "from-carol"));
+    expect(await h.state.get(`webex:room-external:${PRIVATE_ROOM}`)).toBe(true);
+
+    // A new instance refreshes the room (fetchChannelInfo) without having seen Carol.
+    vi.unstubAllGlobals();
+    const second = setUp({ state: h.state });
+    await second.h.init();
+    const channelId = second.h.adapter.channelIdFromThreadId(groupThreadId(second.h, PRIVATE_ROOM, "root"));
+    await second.h.adapter.fetchChannelInfo(channelId);
+    expect(second.h.adapter.getChannelVisibility(groupThreadId(second.h, PRIVATE_ROOM, "root"))).toBe("external");
+
+    // After the room info's day, the room is looked up again and stays external.
+    await second.h.state.delete(`webex:room:${PRIVATE_ROOM}`);
+    vi.unstubAllGlobals();
+    const third = setUp({ state: h.state });
+    await third.h.deliverMessage(mention(PRIVATE_ROOM, ALICE.id, "from-alice"));
+    expect(third.h.api.requestsTo("GET", `/rooms/${PRIVATE_ROOM}`)).toHaveLength(1);
+    expect(third.h.adapter.getChannelVisibility(groupThreadId(third.h, PRIVATE_ROOM, "from-alice"))).toBe("external");
+  });
+
+  it("stops trusting a space's isPublic after a day", async () => {
+    const { h } = setUp();
+    await h.deliverMessage(mention(PUBLIC_ROOM, ALICE.id, "first"));
+    const threadId = groupThreadId(h, PUBLIC_ROOM, "first");
+    expect(h.adapter.getChannelVisibility(threadId)).toBe("workspace");
+
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 25 * 60 * 60 * 1000 });
+    try {
+      expect(h.adapter.getChannelVisibility(threadId)).toBe("unknown");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("checks the organization of authors whose message carries a display name", async () => {
+    const { h } = setUp();
+    await h.deliverMessage({ ...mention(PRIVATE_ROOM, CAROL.id, "named"), personDisplayName: CAROL.displayName });
+    expect(h.adapter.getChannelVisibility(groupThreadId(h, PRIVATE_ROOM, "named"))).toBe("external");
+  });
+
   it("reports a DM with someone from another organization as external", async () => {
     const { h } = setUp();
     h.api.addRoom({ id: "dm-carol", type: "direct" });
@@ -119,10 +162,11 @@ describe("channel visibility", () => {
   });
 
   it("still delivers the message when the room lookup fails", async () => {
-    const { h } = setUp();
+    const { h, seen } = setUp();
     h.api.failNext({ method: "GET", path: `/rooms/${PUBLIC_ROOM}` }, 500);
     const { message } = await h.deliverMessage(mention(PUBLIC_ROOM));
 
+    expect(seen).toHaveLength(1);
     expect(h.adapter.getChannelVisibility(groupThreadId(h, PUBLIC_ROOM, message.id))).toBe("unknown");
     expect(h.logger.entries.some((entry) => entry.level === "warn" && /room visibility/.test(entry.message))).toBe(true);
   });

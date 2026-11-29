@@ -95,11 +95,11 @@ Webex needs the DM's room ID for edits and history. The adapter stores it in Cha
 | Value | When |
 | --- | --- |
 | `"external"` | Someone from another Webex organization than the bot's has posted or clicked a card there (checked first) |
-| `"private"` | A DM, or a group space that isn't public |
+| `"private"` | A DM with someone from the bot's organization, or a group space that isn't public |
 | `"workspace"` | A public space: anyone in its organization can find and join it (Webex's `isPublic`) |
-| `"unknown"` | The adapter hasn't seen the room yet |
+| `"unknown"` | The adapter hasn't seen the room, or last looked it up more than a day ago |
 
-Before an incoming message or card action reaches your handlers, the adapter looks the room up once (`GET /rooms/{id}`) and caches its type and `isPublic` in Chat state for a day (`webex:room:<roomId>`). `fetchThread` and `fetchChannelInfo` refresh it. If the lookup fails, the event is still delivered and the value is `"unknown"`. `"external"` only reflects people the bot has seen: a space someone from another organization joined but hasn't written in yet still reads as `"private"` or `"workspace"`.
+Before an incoming message or card action reaches your handlers, the adapter looks the room up once (`GET /rooms/{id}`) and caches its type and `isPublic` in Chat state for a day (`webex:room:<roomId>`). `fetchThread` and `fetchChannelInfo` refresh it. If the lookup fails, the event is still delivered and the value is `"unknown"`. A room is marked `"external"` under its own key (`webex:room-external:<roomId>`) for 30 days after the bot last saw someone from another organization there, so refreshing the room's info doesn't clear it. `"external"` only reflects people the bot has seen: a space someone from another organization joined but hasn't written in yet still reads as `"private"` or `"workspace"`.
 
 ### Errors
 

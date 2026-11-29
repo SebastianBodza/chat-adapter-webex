@@ -118,6 +118,12 @@ const ROOM_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 /** Rooms kept in memory per instance; the oldest are dropped beyond this. */
 const ROOM_CACHE_MAX = 1000;
 const roomInfoKey = (roomId: string) => `webex:room:${roomId}`;
+/**
+ * Marks a room where someone from another organization has posted. Kept apart
+ * from the room's type and visibility, which expire after a day: a guest who
+ * posted once keeps the room external for as long as a DM mapping lives.
+ */
+const roomExternalKey = (roomId: string) => `webex:room-external:${roomId}`;
 
 /**
  * Who can see a conversation: the same values as chat's ChannelVisibility,
@@ -1568,10 +1574,13 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     if (type === "direct") {
       return "private";
     }
-    if (info?.isPublic === true) {
+    // A space can be made public or private at any time; trust it for a day.
+    const isPublic =
+      info && Date.now() - info.at < ROOM_CACHE_TTL_MS ? info.isPublic : undefined;
+    if (isPublic === true) {
       return "workspace";
     }
-    if (type === "group" && info?.isPublic === false) {
+    if (type === "group" && isPublic === false) {
       return "private";
     }
     return "unknown";
@@ -1979,16 +1988,27 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     const info: WebexRoomInfo = {
       type: room.type,
       isPublic: room.isPublic,
-      external: this.roomInfoCache.get(roomId)?.external,
+      external:
+        this.roomInfoCache.get(roomId)?.external || (await this.readRoomExternal(roomId)),
     };
     this.cacheRoomInfo(roomId, info);
     await this.storeRoomInfo(roomId, info);
   }
 
+  /** Whether Chat state says someone from another organization posted in the room. */
+  private async readRoomExternal(roomId: string): Promise<boolean | undefined> {
+    try {
+      return (await this.chat?.getState().get<boolean>(roomExternalKey(roomId))) || undefined;
+    } catch (error) {
+      this.logger.debug("Could not read Webex room from Chat state", { roomId, error });
+      return undefined;
+    }
+  }
+
   /** Caches room info in memory, dropping the oldest beyond ROOM_CACHE_MAX. */
-  private cacheRoomInfo(roomId: string, info: WebexRoomInfo): void {
+  private cacheRoomInfo(roomId: string, info: WebexRoomInfo, at = Date.now()): void {
     this.roomInfoCache.delete(roomId);
-    this.roomInfoCache.set(roomId, { ...info, at: Date.now() });
+    this.roomInfoCache.set(roomId, { ...info, at });
     for (const oldest of this.roomInfoCache.keys()) {
       if (this.roomInfoCache.size <= ROOM_CACHE_MAX) {
         break;
@@ -1999,7 +2019,10 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
 
   private async storeRoomInfo(roomId: string, info: WebexRoomInfo): Promise<void> {
     try {
-      await this.chat?.getState().set(roomInfoKey(roomId), info, ROOM_CACHE_TTL_MS);
+      const { type, isPublic } = info;
+      await this.chat
+        ?.getState()
+        .set(roomInfoKey(roomId), { type, isPublic }, ROOM_CACHE_TTL_MS);
     } catch (error) {
       this.logger.debug("Could not store Webex room in Chat state", { roomId, error });
     }
@@ -2024,9 +2047,12 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     }
     try {
       const stored = await this.chat?.getState().get<WebexRoomInfo>(roomInfoKey(roomId));
-      // An entry that only says "external" still needs the room's isPublic.
       if (stored && (stored.isPublic !== undefined || stored.type === "direct")) {
-        const info = { ...stored, external: stored.external || cached?.external };
+        const info: WebexRoomInfo = {
+          type: stored.type,
+          isPublic: stored.isPublic,
+          external: cached?.external || (await this.readRoomExternal(roomId)),
+        };
         this.cacheRoomInfo(roomId, info);
         if (info.type) {
           this.roomTypeCache.set(roomId, info.type);
@@ -2072,20 +2098,30 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
       return;
     }
     const current = this.roomInfoCache.get(roomId);
-    const info: WebexRoomInfo = {
-      type: current?.type ?? this.roomTypeCache.get(roomId),
-      isPublic: current?.isPublic,
-      external: true,
-    };
-    this.cacheRoomInfo(roomId, info);
-    await this.storeRoomInfo(roomId, info);
+    // Keep the room's lookup time, so marking it external doesn't make a
+    // day-old isPublic look fresh.
+    this.cacheRoomInfo(
+      roomId,
+      {
+        type: current?.type ?? this.roomTypeCache.get(roomId),
+        isPublic: current?.isPublic,
+        external: true,
+      },
+      current?.at ?? 0
+    );
+    try {
+      await this.chat?.getState().set(roomExternalKey(roomId), true, DM_MAPPING_TTL_MS);
+    } catch (error) {
+      this.logger.debug("Could not store Webex room in Chat state", { roomId, error });
+    }
   }
 
   /** Caches the authors of `messages` so parseWebexMessage can name them. */
   private async loadAuthors(messages: WebexMessage[]): Promise<void> {
     const personIds = new Set<string>();
     for (const message of messages) {
-      if (message.personId && !message.personDisplayName) {
+      // Also authors with a display name: their orgId marks external rooms.
+      if (message.personId) {
         personIds.add(message.personId);
       }
     }
