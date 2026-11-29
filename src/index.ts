@@ -121,7 +121,7 @@ const roomInfoKey = (roomId: string) => `webex:room:${roomId}`;
 /**
  * Marks a room where someone from another organization has posted. Kept apart
  * from the room's type and visibility, which expire after a day: a guest who
- * posted once keeps the room external for as long as a DM mapping lives.
+ * posted keeps the room external for ROOM_EXTERNAL_TTL_MS after the bot last saw them.
  */
 const roomExternalKey = (roomId: string) => `webex:room-external:${roomId}`;
 
@@ -135,9 +135,20 @@ export type WebexChannelVisibility = "private" | "workspace" | "external" | "unk
 interface WebexRoomInfo {
   type?: "direct" | "group";
   isPublic?: boolean;
-  /** Someone from another organization than the bot's has posted in the room. */
-  external?: boolean;
+  /**
+   * Until when the room counts as external: someone from another organization
+   * than the bot's posted there within ROOM_EXTERNAL_TTL_MS.
+   */
+  externalUntil?: number;
 }
+
+/** How long a room stays external after the bot last saw someone from another organization there. */
+const ROOM_EXTERNAL_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const isExternal = (info: WebexRoomInfo | undefined): boolean =>
+  (info?.externalUntil ?? 0) > Date.now();
+/** The later of two expiry times that may be missing. */
+const laterOf = (a?: number, b?: number): number | undefined =>
+  a === undefined ? b : b === undefined ? a : Math.max(a, b);
 const DM_MAPPING_REFRESH_MS = 24 * 60 * 60 * 1000;
 /**
  * The Chat state key for a person's DM room. Like Chat's own keys (dedupe,
@@ -1563,11 +1574,11 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
       const dmRoom = this.dmRoomCache.get(personId);
       const external =
         this.isFromOtherOrg(this.cachedPerson(personId)) ||
-        (dmRoom !== undefined && this.roomInfoCache.get(dmRoom)?.external);
+        (dmRoom !== undefined && isExternal(this.roomInfoCache.get(dmRoom)));
       return external ? "external" : "private";
     }
     const info = this.roomInfoCache.get(roomId);
-    if (info?.external) {
+    if (isExternal(info)) {
       return "external";
     }
     const type = info?.type ?? this.roomTypeCache.get(roomId);
@@ -1988,17 +1999,20 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     const info: WebexRoomInfo = {
       type: room.type,
       isPublic: room.isPublic,
-      external:
-        this.roomInfoCache.get(roomId)?.external || (await this.readRoomExternal(roomId)),
+      externalUntil: laterOf(
+        this.roomInfoCache.get(roomId)?.externalUntil,
+        await this.readRoomExternal(roomId)
+      ),
     };
     this.cacheRoomInfo(roomId, info);
     await this.storeRoomInfo(roomId, info);
   }
 
-  /** Whether Chat state says someone from another organization posted in the room. */
-  private async readRoomExternal(roomId: string): Promise<boolean | undefined> {
+  /** Until when Chat state says the room is external, if it does. */
+  private async readRoomExternal(roomId: string): Promise<number | undefined> {
     try {
-      return (await this.chat?.getState().get<boolean>(roomExternalKey(roomId))) || undefined;
+      const until = await this.chat?.getState().get<number>(roomExternalKey(roomId));
+      return typeof until === "number" ? until : undefined;
     } catch (error) {
       this.logger.debug("Could not read Webex room from Chat state", { roomId, error });
       return undefined;
@@ -2051,7 +2065,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
         const info: WebexRoomInfo = {
           type: stored.type,
           isPublic: stored.isPublic,
-          external: cached?.external || (await this.readRoomExternal(roomId)),
+          externalUntil: laterOf(cached?.externalUntil, await this.readRoomExternal(roomId)),
         };
         this.cacheRoomInfo(roomId, info);
         if (info.type) {
@@ -2088,7 +2102,9 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     const people = [...personIds]
       .map((personId) => this.cachedPerson(personId))
       .filter((person): person is WebexPerson => Boolean(person?.orgId));
-    if (people.length === 0 || this.roomInfoCache.get(roomId)?.external) {
+    // Refresh the mark at most once a day, like the DM mapping.
+    const markedUntil = this.roomInfoCache.get(roomId)?.externalUntil ?? 0;
+    if (people.length === 0 || markedUntil - Date.now() > ROOM_EXTERNAL_TTL_MS - DM_MAPPING_REFRESH_MS) {
       return;
     }
     if (!this.botOrgId && this._botUserId) {
@@ -2105,12 +2121,14 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
       {
         type: current?.type ?? this.roomTypeCache.get(roomId),
         isPublic: current?.isPublic,
-        external: true,
+        externalUntil: Date.now() + ROOM_EXTERNAL_TTL_MS,
       },
       current?.at ?? 0
     );
     try {
-      await this.chat?.getState().set(roomExternalKey(roomId), true, DM_MAPPING_TTL_MS);
+      await this.chat
+        ?.getState()
+        .set(roomExternalKey(roomId), Date.now() + ROOM_EXTERNAL_TTL_MS, ROOM_EXTERNAL_TTL_MS);
     } catch (error) {
       this.logger.debug("Could not store Webex room in Chat state", { roomId, error });
     }

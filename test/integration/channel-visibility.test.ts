@@ -100,7 +100,7 @@ describe("channel visibility", () => {
   it("keeps a space external when its room info is refreshed or expires", async () => {
     const { h } = setUp();
     await h.deliverMessage(mention(PRIVATE_ROOM, CAROL.id, "from-carol"));
-    expect(await h.state.get(`webex:room-external:${PRIVATE_ROOM}`)).toBe(true);
+    expect(await h.state.get(`webex:room-external:${PRIVATE_ROOM}`)).toBeGreaterThan(Date.now());
 
     // A new instance refreshes the room (fetchChannelInfo) without having seen Carol.
     vi.unstubAllGlobals();
@@ -117,6 +117,24 @@ describe("channel visibility", () => {
     await third.h.deliverMessage(mention(PRIVATE_ROOM, ALICE.id, "from-alice"));
     expect(third.h.api.requestsTo("GET", `/rooms/${PRIVATE_ROOM}`)).toHaveLength(1);
     expect(third.h.adapter.getChannelVisibility(groupThreadId(third.h, PRIVATE_ROOM, "from-alice"))).toBe("external");
+  });
+
+  it("stops reporting a space as external 30 days after the bot last saw the guest, even in a long-lived instance", async () => {
+    const { h } = setUp();
+    await h.deliverMessage(mention(PRIVATE_ROOM, CAROL.id, "from-carol"));
+    const threadId = groupThreadId(h, PRIVATE_ROOM, "from-carol");
+    expect(h.adapter.getChannelVisibility(threadId)).toBe("external");
+
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 31 * 24 * 60 * 60 * 1000 });
+    try {
+      // The fake state adapter doesn't expire keys itself; drop it as Redis would.
+      await h.state.delete(`webex:room-external:${PRIVATE_ROOM}`);
+      expect(h.adapter.getChannelVisibility(threadId)).not.toBe("external");
+      await h.deliverMessage(mention(PRIVATE_ROOM, ALICE.id, "from-alice"));
+      expect(h.adapter.getChannelVisibility(groupThreadId(h, PRIVATE_ROOM, "from-alice"))).toBe("private");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("stops trusting a space's isPublic after a day", async () => {
