@@ -7,7 +7,8 @@
  * Behaviour mirrors the real API where it matters for the adapter:
  * - `GET /messages` lists newest-first and pages with `beforeMessage`.
  * - Bots listing a group space without `mentionedPeople=me` get a 403.
- * - `POST /messages` with `toPersonId` creates (or reuses) a direct room.
+ * - `POST /messages` with `toPersonId` creates (or reuses) a direct room;
+ *   `GET /messages/direct` and `GET /memberships` find it and its members.
  * - Messages accept either JSON or multipart (`files`) bodies.
  * - Edits follow what the real API does (verified against webexapis.com in
  *   November 2026, see issues #8 and #9): `roomId` + `text`/`markdown` are
@@ -118,9 +119,11 @@ export class FakeWebexApi {
     return person;
   }
 
+  /** Adds a room. Like Webex, every room has `isPublic`, false unless given. */
   addRoom(room: WebexRoom): WebexRoom {
-    this.rooms.set(room.id, room);
-    return room;
+    const stored = { ...room, isPublic: room.isPublic ?? false };
+    this.rooms.set(stored.id, stored);
+    return stored;
   }
 
   /** Stores a message as if a user had sent it. Returns the stored message. */
@@ -275,7 +278,14 @@ export class FakeWebexApi {
       return action ? json(action) : webexError(404, "Attachment action not found");
     }
 
+    if (segments[0] === "memberships" && method === "GET" && segments.length === 1) {
+      return this.listMemberships(query);
+    }
+
     if (segments[0] === "messages") {
+      if (segments.length === 2 && segments[1] === "direct" && method === "GET") {
+        return this.listDirectMessages(query);
+      }
       if (segments.length === 1 && method === "GET") {
         return this.listMessages(query);
       }
@@ -303,6 +313,59 @@ export class FakeWebexApi {
     return webexError(404, `No fake route for ${method} ${path}`);
   }
 
+  /**
+   * `GET /messages/direct?personId=`: the bot's 1:1 messages with a person,
+   * newest first. Real Webex answers 404 "Failed to get one on one
+   * conversation" when there is no such DM (verified November 2026).
+   */
+  private listDirectMessages(query: URLSearchParams): Response {
+    const personId = query.get("personId");
+    const room = personId ? this.directRoomFor(personId) : undefined;
+    if (!room) {
+      return webexError(404, "Failed to get one on one conversation");
+    }
+    const max = Math.min(Number(query.get("max") || 50), 100);
+    const items = this.roomMessagesNewestFirst(room.id)
+      .slice(0, max)
+      .map((message) => this.publicMessage(message));
+    return json({ items });
+  }
+
+  /**
+   * `GET /memberships?roomId=`: the bot plus everyone who wrote in the room. A
+   * direct room named `direct-<personId>` also has that person as a member,
+   * even before they wrote.
+   */
+  private listMemberships(query: URLSearchParams): Response {
+    const room = this.rooms.get(query.get("roomId") ?? "");
+    if (!room) {
+      return webexError(404, "Room not found");
+    }
+    const members = new Set([this.bot.id]);
+    const named = room.id.startsWith("direct-") ? room.id.slice("direct-".length) : undefined;
+    if (named && this.people.has(named)) {
+      members.add(named);
+    }
+    for (const message of this.messages.values()) {
+      if (message.roomId === room.id && message.personId) {
+        members.add(message.personId);
+      }
+    }
+    return json({ items: [...members].map((personId) => ({ roomId: room.id, personId })) });
+  }
+
+  /** Newest first; insertion order breaks timestamp ties so the order is total. */
+  private roomMessagesNewestFirst(roomId: string): StoredMessage[] {
+    const insertionOrder = new Map([...this.messages.keys()].map((id, index) => [id, index]));
+    return [...this.messages.values()]
+      .filter((message) => message.roomId === roomId)
+      .sort(
+        (a, b) =>
+          Date.parse(b.created ?? "") - Date.parse(a.created ?? "") ||
+          (insertionOrder.get(b.id) ?? 0) - (insertionOrder.get(a.id) ?? 0)
+      );
+  }
+
   private listMessages(query: URLSearchParams): Response {
     const roomId = query.get("roomId");
     if (!roomId) {
@@ -321,15 +384,7 @@ export class FakeWebexApi {
     const max = Math.min(Number(query.get("max") || 50), 100);
     const beforeMessage = query.get("beforeMessage");
 
-    // Newest first; insertion order breaks timestamp ties so the order is total.
-    const insertionOrder = new Map([...this.messages.keys()].map((id, index) => [id, index]));
-    let items = [...this.messages.values()]
-      .filter((message) => message.roomId === roomId)
-      .sort(
-        (a, b) =>
-          Date.parse(b.created ?? "") - Date.parse(a.created ?? "") ||
-          (insertionOrder.get(b.id) ?? 0) - (insertionOrder.get(a.id) ?? 0)
-      );
+    let items = this.roomMessagesNewestFirst(roomId);
 
     // The cursor is a position in the full room timeline, applied before any
     // filter, so messages sharing the pivot's timestamp are never skipped.

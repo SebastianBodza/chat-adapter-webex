@@ -61,8 +61,127 @@ const DM_ROOT_SENTINEL = "root";
 const DM_ROOM_PREFIX = "dm:";
 const AUTHOR_LOOKUP_BATCH = 5;
 const BOT_IDENTITY_RETRY_MS = 60 * 1000;
+/** How long a looked-up person is trusted, in memory and in Chat state (Google Chat uses 7 days, Slack 8). */
+const PERSON_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/** People kept in memory per instance; the oldest are dropped beyond this. */
+const PERSON_CACHE_MAX = 1000;
+
+/** A person as kept in Chat state, with when Webex was asked. */
+interface StoredWebexPerson {
+  person: WebexPerson;
+  fetchedAt: number;
+}
+
+/**
+ * Yields from `source` until `signal` aborts, even while waiting for the next
+ * chunk, then stops the source. The same as Chat's own stream wrapper, for
+ * callers of `adapter.stream()` that pass a signal directly.
+ */
+async function* untilAborted<T>(
+  source: AsyncIterable<T>,
+  signal: AbortSignal | undefined
+): AsyncIterable<T> {
+  if (!signal) {
+    yield* source;
+    return;
+  }
+  const iterator = source[Symbol.asyncIterator]();
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<IteratorResult<T>>((resolve) => {
+    onAbort = () => resolve({ done: true, value: undefined });
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    while (!signal.aborted) {
+      const result = await Promise.race([iterator.next(), aborted]);
+      if (result.done || signal.aborted) {
+        return;
+      }
+      yield result.value;
+    }
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+    iterator.return?.().catch(() => undefined);
+  }
+}
+/**
+ * Interim edits a streamed reply may use. Webex allows 10 edits per message,
+ * so this leaves room for the final text (and one spare).
+ */
+const STREAM_INTERIM_EDITS = 8;
+const DEFAULT_STREAM_INTERVAL_MS = 500;
 const DM_MAPPING_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+/** How long a room's type and visibility are trusted, in memory and in Chat state. */
+const ROOM_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+/** Rooms kept in memory per instance; the oldest are dropped beyond this. */
+const ROOM_CACHE_MAX = 1000;
+const roomInfoKey = (roomId: string) => `webex:room:${roomId}`;
+/**
+ * Marks a room where someone from another organization has posted. Kept apart
+ * from the room's type and visibility, which expire after a day: a guest who
+ * posted keeps the room external for ROOM_EXTERNAL_TTL_MS after the bot last saw them.
+ */
+const roomExternalKey = (roomId: string) => `webex:room-external:${roomId}`;
+
+/**
+ * Who can see a conversation: the same values as chat's ChannelVisibility,
+ * which is newer than the oldest supported chat, 4.15.
+ */
+export type WebexChannelVisibility = "private" | "workspace" | "external" | "unknown";
+
+/** What the adapter remembers about a room to answer getChannelVisibility(). */
+interface WebexRoomInfo {
+  type?: "direct" | "group";
+  isPublic?: boolean;
+  /**
+   * Until when the room counts as external: someone from another organization
+   * than the bot's posted there within ROOM_EXTERNAL_TTL_MS.
+   */
+  externalUntil?: number;
+}
+
+/** How long a room stays external after the bot last saw someone from another organization there. */
+const ROOM_EXTERNAL_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const isExternal = (info: WebexRoomInfo | undefined): boolean =>
+  (info?.externalUntil ?? 0) > Date.now();
+/** The later of two expiry times that may be missing. */
+const laterOf = (a?: number, b?: number): number | undefined =>
+  a === undefined ? b : b === undefined ? a : Math.max(a, b);
 const DM_MAPPING_REFRESH_MS = 24 * 60 * 60 * 1000;
+/**
+ * The Chat state key for a person's DM room. Like Chat's own keys (dedupe,
+ * locks, subscriptions) and other adapters' keys, it isn't scoped to the bot:
+ * bots that share a state store separate their keys with the state adapter's
+ * keyPrefix.
+ */
+const dmRoomKey = (personId: string) => `webex:dm-room:${personId}`;
+/**
+ * A chunk of a streamed reply: text, or one of chat's structured chunks, of
+ * which only `markdown_text` carries text. (chat's own StreamChunk type is
+ * newer than the oldest supported chat, 4.15.)
+ */
+export type WebexStreamChunk = string | { type: string; text?: string };
+
+/** The streaming options the adapter reads. */
+export interface WebexStreamOptions {
+  /** First interval between interim edits; it doubles after each. Default 500 ms. */
+  updateIntervalMs?: number;
+  /** Stops reading the stream; what arrived so far is kept. */
+  signal?: AbortSignal;
+}
+
+/** What `getUser` returns; the same shape as chat's UserInfo. */
+export interface WebexUserInfo {
+  userId: string;
+  userName: string;
+  fullName: string;
+  email?: string;
+  isBot: boolean;
+  avatarUrl?: string;
+}
+
 const EMOJI_PLACEHOLDER_REGEX = /\{\{emoji:([a-z0-9_]+)\}\}/gi;
 const HMAC_SHA1_HEX_LENGTH = 40;
 const MAX_WEBEX_PAGE_SIZE = 100;
@@ -110,7 +229,13 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
   private _botUserId?: string;
   private _userName: string;
   private readonly personCache = new Map<string, WebexPerson>();
+  /** When each cached person was looked up, to expire them after PERSON_CACHE_TTL_MS. */
+  private readonly personFetchedAt = new Map<string, number>();
   private readonly roomTypeCache = new Map<string, "direct" | "group">();
+  /** Room ID → type and visibility, with when they were looked up. */
+  private readonly roomInfoCache = new Map<string, WebexRoomInfo & { at: number }>();
+  /** The bot's organization, to spot people from other organizations. */
+  private botOrgId?: string;
   private readonly dmRoomCache = new Map<string, string>();
   /** DM room ID → the person on the other side of the bot. */
   private readonly dmPersonCache = new Map<string, string>();
@@ -179,7 +304,8 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
         method: "GET",
       });
       this._botUserId = me.id;
-      this.personCache.set(me.id, me);
+      this.botOrgId = me.orgId;
+      this.rememberPerson(me, Date.now());
       this._userName = me.nickName || me.displayName || this._userName;
       this.logger.info("Webex auth completed", {
         botUserId: this._botUserId,
@@ -267,6 +393,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
 
     const threadId = await this.threadIdForMessage(message, message.personId);
     await this.loadAuthors([message]);
+    await this.ensureRoomInfo(message);
     const parsedMessage = this.parseWebexMessage(message, threadId);
 
     this.chat?.processMessage(this, threadId, parsedMessage, options);
@@ -301,6 +428,10 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
       action.personId,
       payload.data?.personEmail
     );
+    if (action.personId) {
+      await this.noteAuthorOrgs(message.roomId, [action.personId]);
+    }
+    await this.ensureRoomInfo(message);
 
     const actionId = this.resolveActionId(action);
     const value = this.resolveActionValue(action, actionId);
@@ -851,6 +982,78 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     );
   }
 
+  /**
+   * Streams a reply by posting the first text and editing it as more arrives.
+   * Chat's built-in post+edit fallback edits every 500 ms, but Webex allows
+   * only 10 edits per message, so a reply streaming for more than about five
+   * seconds would end truncated with a ValidationError. Here interim edits
+   * come at a doubling interval and stop after STREAM_INTERIM_EDITS, which
+   * always leaves an edit for the final text.
+   */
+  async stream(
+    threadId: string,
+    textStream: AsyncIterable<WebexStreamChunk>,
+    options?: WebexStreamOptions
+  ): Promise<RawMessage<WebexMessage>> {
+    let text = "";
+    let sent: RawMessage<WebexMessage> | undefined;
+    let shown = "";
+    let interimEdits = 0;
+    let intervalMs = Math.max(
+      options?.updateIntervalMs ?? DEFAULT_STREAM_INTERVAL_MS,
+      1
+    );
+    let lastUpdateAt = 0;
+
+    for await (const chunk of untilAborted(textStream, options?.signal)) {
+      text +=
+        typeof chunk === "string"
+          ? chunk
+          : chunk.type === "markdown_text"
+            ? (chunk.text ?? "")
+            : "";
+      if (!text.trim()) {
+        continue;
+      }
+      if (!sent) {
+        sent = await this.postMessage(threadId, { markdown: text });
+        shown = text;
+        lastUpdateAt = Date.now();
+        continue;
+      }
+      if (
+        interimEdits < STREAM_INTERIM_EDITS &&
+        text !== shown &&
+        Date.now() - lastUpdateAt >= intervalMs
+      ) {
+        interimEdits++;
+        intervalMs *= 2;
+        lastUpdateAt = Date.now();
+        try {
+          await this.editMessage(sent.threadId || threadId, sent.id, {
+            markdown: text,
+          });
+          shown = text;
+        } catch (error) {
+          // Like Chat's fallback: a failed interim edit only delays the update.
+          this.logger.warn("Webex stream edit failed", { error });
+        }
+      }
+    }
+
+    if (!sent) {
+      // Nothing to show: Webex rejects empty messages. Like the Teams adapter,
+      // return a message without an id rather than posting a blank one.
+      return { id: "", threadId, raw: { id: "", roomId: "" } as WebexMessage };
+    }
+    if (text !== shown) {
+      return this.editMessage(sent.threadId || threadId, sent.id, {
+        markdown: text,
+      });
+    }
+    return sent;
+  }
+
   async startTyping(_threadId: string, _status?: string): Promise<void> {
     // Webex Messaging API does not provide a typing indicator endpoint.
   }
@@ -1163,9 +1366,8 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
   /**
    * A DM has no Webex threads: the whole conversation is the one thread that
    * openDM() names, rooted at its oldest message. Listed by a room-based
-   * channel ID, the person comes from the cache or the messages; a DM where
-   * only the bot has written, on an instance that hasn't seen it, keeps its
-   * room-based thread ID.
+   * channel ID, the person comes from the messages, or from the room's
+   * memberships when only the bot has written.
    */
   private async listDmThread(
     roomId: string,
@@ -1180,8 +1382,8 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
 
     const personId = roomId.startsWith(DM_ROOM_PREFIX)
       ? roomId.slice(DM_ROOM_PREFIX.length)
-      : this.dmPersonCache.get(resolvedRoomId) ??
-        newestFirst.map((message) => this.otherPerson(message.personId)).find(Boolean);
+      : newestFirst.map((message) => this.otherPerson(message.personId)).find(Boolean) ??
+        (await this.dmPersonForRoom(resolvedRoomId));
     if (personId) {
       // The returned dm: thread needs the room for history and edits.
       await this.setDmRoom(personId, resolvedRoomId);
@@ -1218,9 +1420,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
           method: "GET",
         }
       );
-      if (room.type) {
-        this.roomTypeCache.set(resolvedRoomId, room.type);
-      }
+      await this.rememberRoom(resolvedRoomId, room);
     }
 
     let rootMessage: WebexMessage | undefined;
@@ -1271,9 +1471,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
       }
     );
 
-    if (room.type) {
-      this.roomTypeCache.set(resolvedRoomId, room.type);
-    }
+    await this.rememberRoom(resolvedRoomId, room);
 
     return {
       id: channelId,
@@ -1283,6 +1481,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
         roomId: room.id,
         type: room.type,
         isLocked: room.isLocked,
+        isPublic: room.isPublic,
         lastActivity: room.lastActivity,
       },
     };
@@ -1360,6 +1559,45 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
   }
 
   /**
+   * Who can see a thread's conversation, from what the adapter already knows
+   * (Chat asks synchronously when it builds a thread). Like Slack's adapter,
+   * "external" comes first: someone from another organization than the bot's
+   * has posted there. DMs are "private"; a public space (discoverable by its
+   * whole organization) is "workspace", any other group space "private". A
+   * room the adapter hasn't looked up is "unknown"; incoming webhooks look the
+   * room up before they reach handlers.
+   */
+  getChannelVisibility(threadId: string): WebexChannelVisibility {
+    const { roomId } = this.decodeThreadId(threadId);
+    if (roomId.startsWith(DM_ROOM_PREFIX)) {
+      const personId = roomId.slice(DM_ROOM_PREFIX.length);
+      const dmRoom = this.dmRoomCache.get(personId);
+      const external =
+        this.isFromOtherOrg(this.cachedPerson(personId)) ||
+        (dmRoom !== undefined && isExternal(this.roomInfoCache.get(dmRoom)));
+      return external ? "external" : "private";
+    }
+    const info = this.roomInfoCache.get(roomId);
+    if (isExternal(info)) {
+      return "external";
+    }
+    const type = info?.type ?? this.roomTypeCache.get(roomId);
+    if (type === "direct") {
+      return "private";
+    }
+    // A space can be made public or private at any time; trust it for a day.
+    const isPublic =
+      info && Date.now() - info.at < ROOM_CACHE_TTL_MS ? info.isPublic : undefined;
+    if (isPublic === true) {
+      return "workspace";
+    }
+    if (type === "group" && isPublic === false) {
+      return "private";
+    }
+    return "unknown";
+  }
+
+  /**
    * Parses a raw Webex message synchronously. Webex messages carry no display
    * name or person type, so `author.fullName` and `author.isBot` come from the
    * adapter's person cache: authors it has not looked up yet (through webhooks,
@@ -1384,7 +1622,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     // Webex message objects carry no display name or person type; both come
     // from the person cache, which the adapter's own fetch paths fill through
     // loadAuthors() before parsing (see parseMessage for the public path).
-    const person = raw.personId ? this.personCache.get(raw.personId) : undefined;
+    const person = raw.personId ? this.cachedPerson(raw.personId) : undefined;
     const displayName =
       raw.personDisplayName || person?.displayName || person?.nickName;
     const fullName =
@@ -1552,7 +1790,8 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     }
 
     const personId = roomId.slice(DM_ROOM_PREFIX.length);
-    const mappedRoomId = await this.getDmRoom(personId);
+    // Posting goes by toPersonId, so it never needs to ask Webex for the room.
+    const mappedRoomId = await this.getDmRoom(personId, { askWebex: false });
     return { type: "dm", personId, roomId: mappedRoomId ?? undefined };
   }
 
@@ -1591,7 +1830,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     try {
       await this.chat
         .getState()
-        .set(`webex:dm-room:${personId}`, roomId, DM_MAPPING_TTL_MS);
+        .set(dmRoomKey(personId), roomId, DM_MAPPING_TTL_MS);
       this.dmRoomPersisted.set(personId, { roomId, at: now });
     } catch (error) {
       this.logger.warn("Could not store Webex DM room in Chat state", {
@@ -1601,19 +1840,23 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     }
   }
 
-  private async getDmRoom(personId: string): Promise<string | null> {
+  /**
+   * A person's DM room: from this instance's cache, then Chat state, then
+   * (unless `askWebex` is false) Webex itself, which knows it even when the
+   * state entry expired or was never written. Null when there is no DM yet.
+   */
+  private async getDmRoom(
+    personId: string,
+    { askWebex = true }: { askWebex?: boolean } = {}
+  ): Promise<string | null> {
     const cached = this.dmRoomCache.get(personId);
     if (cached) {
       return cached;
     }
 
-    if (!this.chat) {
-      return null;
-    }
-
-    const fromState = await this.chat
-      .getState()
-      .get<string>(`webex:dm-room:${personId}`);
+    const fromState = this.chat
+      ? await this.chat.getState().get<string>(dmRoomKey(personId))
+      : null;
     if (fromState) {
       this.dmRoomCache.set(personId, fromState);
       this.dmPersonCache.set(fromState, personId);
@@ -1621,7 +1864,58 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
       return fromState;
     }
 
-    return null;
+    if (!askWebex) {
+      return null;
+    }
+    const fromWebex = await this.lookUpDmRoom(personId);
+    if (fromWebex) {
+      await this.setDmRoom(personId, fromWebex);
+    }
+    return fromWebex;
+  }
+
+  /** Asks Webex for the bot's 1:1 room with a person; null if they have none. */
+  private async lookUpDmRoom(personId: string): Promise<string | null> {
+    try {
+      const response = await this.webexRequest<WebexListMessagesResponse>(
+        `/messages/direct?personId=${encodeURIComponent(personId)}&max=1`,
+        { method: "GET" }
+      );
+      return response.items?.[0]?.roomId ?? null;
+    } catch (error) {
+      // Webex answers 404 "Failed to get one on one conversation" without a DM.
+      if (error instanceof ResourceNotFoundError) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * The person in a DM room, from the cache or else the room's memberships:
+   * the member who isn't the bot. For a DM where only the bot has written,
+   * no message names that person. A failed lookup is logged and yields
+   * undefined, so the caller falls back to the room-based thread ID.
+   */
+  private async dmPersonForRoom(roomId: string): Promise<string | undefined> {
+    const cached = this.dmPersonCache.get(roomId);
+    if (cached || !this._botUserId) {
+      return cached;
+    }
+    try {
+      const memberships = await this.webexRequest<{
+        items?: Array<{ personId?: string }>;
+      }>(`/memberships?roomId=${encodeURIComponent(roomId)}`, { method: "GET" });
+      return memberships.items
+        ?.map((membership) => this.otherPerson(membership.personId))
+        .find(Boolean);
+    } catch (error) {
+      this.logger.warn("Could not look up the person in a Webex DM room", {
+        roomId,
+        error,
+      });
+      return undefined;
+    }
   }
 
   private async listRoomMessagesPage(
@@ -1697,11 +1991,155 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     }
   }
 
+  /** Caches a fetched room's type and visibility, in memory and in Chat state. */
+  private async rememberRoom(roomId: string, room: WebexRoom): Promise<void> {
+    if (room.type) {
+      this.roomTypeCache.set(roomId, room.type);
+    }
+    const info: WebexRoomInfo = {
+      type: room.type,
+      isPublic: room.isPublic,
+      externalUntil: laterOf(
+        this.roomInfoCache.get(roomId)?.externalUntil,
+        await this.readRoomExternal(roomId)
+      ),
+    };
+    this.cacheRoomInfo(roomId, info);
+    await this.storeRoomInfo(roomId, info);
+  }
+
+  /** Until when Chat state says the room is external, if it does. */
+  private async readRoomExternal(roomId: string): Promise<number | undefined> {
+    try {
+      const until = await this.chat?.getState().get<number>(roomExternalKey(roomId));
+      return typeof until === "number" ? until : undefined;
+    } catch (error) {
+      this.logger.debug("Could not read Webex room from Chat state", { roomId, error });
+      return undefined;
+    }
+  }
+
+  /** Caches room info in memory, dropping the oldest beyond ROOM_CACHE_MAX. */
+  private cacheRoomInfo(roomId: string, info: WebexRoomInfo, at = Date.now()): void {
+    this.roomInfoCache.delete(roomId);
+    this.roomInfoCache.set(roomId, { ...info, at });
+    for (const oldest of this.roomInfoCache.keys()) {
+      if (this.roomInfoCache.size <= ROOM_CACHE_MAX) {
+        break;
+      }
+      this.roomInfoCache.delete(oldest);
+    }
+  }
+
+  private async storeRoomInfo(roomId: string, info: WebexRoomInfo): Promise<void> {
+    try {
+      const { type, isPublic } = info;
+      await this.chat
+        ?.getState()
+        .set(roomInfoKey(roomId), { type, isPublic }, ROOM_CACHE_TTL_MS);
+    } catch (error) {
+      this.logger.debug("Could not store Webex room in Chat state", { roomId, error });
+    }
+  }
+
+  /**
+   * Makes sure the room's visibility is known before a webhook reaches Chat,
+   * so handlers see a real `thread.channelVisibility`: from memory, then Chat
+   * state, then `GET /rooms/{id}`. DMs need no lookup. A failure only logs;
+   * the event is still dispatched.
+   */
+  private async ensureRoomInfo(
+    message: Pick<WebexMessage, "roomId" | "roomType">
+  ): Promise<void> {
+    const { roomId } = message;
+    if (message.roomType === "direct") {
+      return;
+    }
+    const cached = this.roomInfoCache.get(roomId);
+    if (cached && cached.isPublic !== undefined && Date.now() - cached.at < ROOM_CACHE_TTL_MS) {
+      return;
+    }
+    try {
+      const stored = await this.chat?.getState().get<WebexRoomInfo>(roomInfoKey(roomId));
+      if (stored && (stored.isPublic !== undefined || stored.type === "direct")) {
+        const info: WebexRoomInfo = {
+          type: stored.type,
+          isPublic: stored.isPublic,
+          externalUntil: laterOf(cached?.externalUntil, await this.readRoomExternal(roomId)),
+        };
+        this.cacheRoomInfo(roomId, info);
+        if (info.type) {
+          this.roomTypeCache.set(roomId, info.type);
+        }
+        return;
+      }
+    } catch (error) {
+      this.logger.debug("Could not read Webex room from Chat state", { roomId, error });
+    }
+    try {
+      const room = await this.webexRequest<WebexRoom>(
+        `/rooms/${encodeURIComponent(roomId)}`,
+        { method: "GET" }
+      );
+      await this.rememberRoom(roomId, room);
+    } catch (error) {
+      this.logger.warn("Could not fetch Webex room visibility", { roomId, error });
+    }
+  }
+
+  private isFromOtherOrg(person: WebexPerson | undefined): boolean {
+    return Boolean(
+      person?.orgId && this.botOrgId && person.orgId !== this.botOrgId
+    );
+  }
+
+  /**
+   * Marks a room external once one of these (already looked-up) people is
+   * from another organization than the bot's. When the bot's ID was
+   * configured, its organization is looked up the first time it matters.
+   */
+  private async noteAuthorOrgs(roomId: string, personIds: Iterable<string>): Promise<void> {
+    const people = [...personIds]
+      .map((personId) => this.cachedPerson(personId))
+      .filter((person): person is WebexPerson => Boolean(person?.orgId));
+    // Refresh the mark at most once a day, like the DM mapping.
+    const markedUntil = this.roomInfoCache.get(roomId)?.externalUntil ?? 0;
+    if (people.length === 0 || markedUntil - Date.now() > ROOM_EXTERNAL_TTL_MS - DM_MAPPING_REFRESH_MS) {
+      return;
+    }
+    if (!this.botOrgId && this._botUserId) {
+      this.botOrgId = (await this.getPerson(this._botUserId))?.orgId;
+    }
+    if (!people.some((person) => this.isFromOtherOrg(person))) {
+      return;
+    }
+    const current = this.roomInfoCache.get(roomId);
+    // Keep the room's lookup time, so marking it external doesn't make a
+    // day-old isPublic look fresh.
+    this.cacheRoomInfo(
+      roomId,
+      {
+        type: current?.type ?? this.roomTypeCache.get(roomId),
+        isPublic: current?.isPublic,
+        externalUntil: Date.now() + ROOM_EXTERNAL_TTL_MS,
+      },
+      current?.at ?? 0
+    );
+    try {
+      await this.chat
+        ?.getState()
+        .set(roomExternalKey(roomId), Date.now() + ROOM_EXTERNAL_TTL_MS, ROOM_EXTERNAL_TTL_MS);
+    } catch (error) {
+      this.logger.debug("Could not store Webex room in Chat state", { roomId, error });
+    }
+  }
+
   /** Caches the authors of `messages` so parseWebexMessage can name them. */
   private async loadAuthors(messages: WebexMessage[]): Promise<void> {
     const personIds = new Set<string>();
     for (const message of messages) {
-      if (message.personId && !message.personDisplayName) {
+      // Also authors with a display name: their orgId marks external rooms.
+      if (message.personId) {
         personIds.add(message.personId);
       }
     }
@@ -1715,30 +2153,146 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
           .map((personId) => this.getPerson(personId))
       );
     }
+
+    const authorsByRoom = new Map<string, Set<string>>();
+    for (const message of messages) {
+      if (message.personId && message.personId !== this._botUserId) {
+        const authors = authorsByRoom.get(message.roomId) ?? new Set<string>();
+        authors.add(message.personId);
+        authorsByRoom.set(message.roomId, authors);
+      }
+    }
+    for (const [roomId, authors] of authorsByRoom) {
+      await this.noteAuthorOrgs(roomId, authors);
+    }
   }
 
+  /**
+   * A person from this instance's cache, then Chat state, then `GET /people`.
+   * Like Slack's and Google Chat's user caches, lookups are shared through
+   * Chat state for PERSON_CACHE_TTL_MS, so new instances (serverless cold
+   * starts) don't ask Webex again. Failures yield undefined and are retried
+   * next time.
+   */
   private async getPerson(personId: string): Promise<WebexPerson | undefined> {
-    const cached = this.personCache.get(personId);
+    const cached = this.cachedPerson(personId);
     if (cached) {
       return cached;
     }
 
+    const key = `webex:person:${personId}`;
     try {
-      const person = await this.webexRequest<WebexPerson>(
-        `/people/${encodeURIComponent(personId)}`,
-        {
-          method: "GET",
-        }
-      );
-      this.personCache.set(personId, person);
-      return person;
+      const stored = await this.chat
+        ?.getState()
+        .get<StoredWebexPerson | WebexPerson>(key);
+      // Older entries hold the person itself, without a lookup time.
+      const entry =
+        stored && "person" in stored
+          ? stored
+          : stored
+            ? { person: stored, fetchedAt: Date.now() }
+            : undefined;
+      if (entry && Date.now() - entry.fetchedAt < PERSON_CACHE_TTL_MS) {
+        this.rememberPerson(entry.person, entry.fetchedAt);
+        return entry.person;
+      }
     } catch (error) {
-      this.logger.debug("Could not fetch Webex person", {
+      this.logger.debug("Could not read Webex person from Chat state", {
         personId,
         error,
       });
+    }
+
+    let person: WebexPerson;
+    try {
+      person = await this.webexRequest<WebexPerson>(
+        `/people/${encodeURIComponent(personId)}`,
+        { method: "GET" }
+      );
+    } catch (error) {
+      // Like Slack's user lookup: a failure is worth a warning, an unknown
+      // person isn't.
+      if (error instanceof ResourceNotFoundError) {
+        this.logger.debug("Webex person not found", { personId });
+      } else {
+        this.logger.warn("Could not fetch Webex person", { personId, error });
+      }
       return undefined;
     }
+
+    const { id, displayName, nickName, type, emails, avatar, orgId } = person;
+    const kept: WebexPerson = { id, displayName, nickName, type, emails, avatar, orgId };
+    const fetchedAt = Date.now();
+    this.rememberPerson(kept, fetchedAt);
+    try {
+      const entry: StoredWebexPerson = { person: kept, fetchedAt };
+      await this.chat?.getState().set(key, entry, PERSON_CACHE_TTL_MS);
+    } catch (error) {
+      this.logger.debug("Could not store Webex person in Chat state", {
+        personId,
+        error,
+      });
+    }
+    return kept;
+  }
+
+  /** A person from this instance's cache, if looked up within PERSON_CACHE_TTL_MS. */
+  private cachedPerson(personId: string): WebexPerson | undefined {
+    const fetchedAt = this.personFetchedAt.get(personId) ?? 0;
+    return Date.now() - fetchedAt < PERSON_CACHE_TTL_MS
+      ? this.personCache.get(personId)
+      : undefined;
+  }
+
+  /** Caches a person in memory, dropping the oldest beyond PERSON_CACHE_MAX. */
+  private rememberPerson(person: WebexPerson, fetchedAt: number): void {
+    this.personCache.delete(person.id);
+    this.personCache.set(person.id, person);
+    this.personFetchedAt.set(person.id, fetchedAt);
+    for (const oldest of this.personCache.keys()) {
+      if (this.personCache.size <= PERSON_CACHE_MAX) {
+        break;
+      }
+      this.personCache.delete(oldest);
+      this.personFetchedAt.delete(oldest);
+    }
+  }
+
+  /**
+   * Looks up a Webex person, or null if Webex doesn't know them or the
+   * lookup failed (logged as a warning), like Slack's and Google Chat's
+   * `getUser`. Note that
+   * `chat.getUser()` can't route Webex person IDs to this adapter; call
+   * `chat.getAdapter("webex").getUser(id)`.
+   */
+  async getUser(userId: string): Promise<WebexUserInfo | null> {
+    const person = await this.getPerson(userId);
+    if (!person) {
+      return null;
+    }
+    const email = person.emails?.[0];
+    const fullName = person.displayName || person.nickName || email || person.id;
+    return {
+      userId: person.id,
+      userName: email ? this.emailToUserName(email) : fullName,
+      fullName,
+      email,
+      isBot: person.type === "bot",
+      avatarUrl: person.avatar,
+    };
+  }
+
+  /**
+   * Restores a file attachment's download after Chat rebuilt the message from
+   * JSON (queue, debounce and burst concurrency strategies keep messages in
+   * Chat state, which drops functions).
+   */
+  rehydrateAttachment(attachment: Attachment): Attachment {
+    if (!attachment.url || attachment.fetchData) {
+      return attachment;
+    }
+    const url = attachment.url;
+    return { ...attachment, fetchData: () => this.downloadFile(url) };
   }
 
   private async buildCreateMessageRequestBody(
@@ -1833,23 +2387,25 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
       url,
       name: fileName,
       mimeType,
-      fetchData: async () => {
-        const response = await fetch(url, {
-          method: "GET",
-          headers: {
-            Authorization: `Bearer ${this.botToken}`,
-          },
-        });
-        if (!response.ok) {
-          throw new NetworkError(
-            "webex",
-            `Failed to fetch attachment: ${response.status}`
-          );
-        }
-        const buffer = Buffer.from(await response.arrayBuffer());
-        return buffer;
-      },
+      fetchData: () => this.downloadFile(url),
     };
+  }
+
+  /** Downloads a Webex file; file URLs need the bot token. */
+  private async downloadFile(url: string): Promise<Buffer> {
+    const response = await fetch(url, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${this.botToken}`,
+      },
+    });
+    if (!response.ok) {
+      throw new NetworkError(
+        "webex",
+        `Failed to fetch attachment: ${response.status}`
+      );
+    }
+    return Buffer.from(await response.arrayBuffer());
   }
 
   private fileNameFromUrl(url: string): string {

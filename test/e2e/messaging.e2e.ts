@@ -204,6 +204,35 @@ describe("streaming, typing and reactions", () => {
     expect(replies.map((m) => m.id)).toEqual([reply.id]);
   });
 
+  it("finishes a long streamed reply within Webex's 10-edit limit (#33)", async () => {
+    const t = tag();
+    const words = Array.from({ length: 30 }, (_, index) => `w${index}`);
+    let posted: Promise<unknown> | undefined;
+    bot.handlers.mention = async (thread, message) => {
+      if (!message.text.includes(t)) return;
+      // About 12 s at Chat's default 500 ms updates: Chat's own post+edit
+      // fallback would need ~24 edits and end truncated.
+      posted = thread.post(
+        (async function* () {
+          for (const word of words) {
+            await sleep(400);
+            yield `${word} `;
+          }
+          yield `long ${t}`;
+        })()
+      );
+      await posted;
+    };
+    const root = await bot.mentionBot(`long stream ${t}`);
+
+    const expected = `${words.join(" ")} long ${t}`;
+    const reply = await waitForBotMessage(bot, (m) => m.text === expected, "the full long stream", {
+      parentId: root.id,
+    });
+    await expect(posted).resolves.toBeDefined();
+    expect(reply.text).toBe(expected);
+  });
+
   it("accepts typing indicators as a no-op and rejects reactions", async () => {
     const t = tag();
     const thread = bot.chat.channel(channelId);

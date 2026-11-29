@@ -404,6 +404,9 @@ describe("handleWebhook", () => {
         emails: ["user2@example.com"],
       })
     );
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ id: "room-modal-1", type: "group", isPublic: false })
+    );
     fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
 
     const adapter = createWebexAdapter({
@@ -437,7 +440,7 @@ describe("handleWebhook", () => {
       feedback: "Looks great",
       category: "feature",
     });
-    const deleteCall = fetchMock.mock.calls[3];
+    const deleteCall = fetchMock.mock.calls[4];
     expect(String(deleteCall[0])).toContain("/messages/msg-modal-1");
     expect((deleteCall[1] as RequestInit).method).toBe("DELETE");
   });

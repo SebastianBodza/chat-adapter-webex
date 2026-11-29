@@ -76,13 +76,30 @@ bot.onNewMention(async (thread, message) => {
 - Modals (form cards with submit/close actions)
 - File uploads (single file per message)
 - Thread support (parentId-based threading)
+- Streaming replies within Webex's 10-edit limit
+- `getUser(personId)` (call it on the adapter: `chat.getUser()` can't route Webex IDs)
+- Attachments survive Chat's `queue` / `debounce` / `burst` concurrency strategies
+- `thread.channelVisibility` (see "Channel visibility" below)
 - Webhook signature verification (HMAC-SHA1)
 
 ### Direct messages
 
 A 1:1 conversation has one thread ID: the one `openDM(personId)` returns. Incoming DMs, card actions and modals in a DM, and the bot's own DM messages all use it, so thread state and subscriptions set on an `openDM()` thread apply to the person's replies. The `chat` SDK sends DMs to `onDirectMessage` handlers when you register any, even in a subscribed thread; otherwise they arrive as `onSubscribedMessage` or `onNewMention`.
 
-Webex needs the DM's room ID for edits and history, so the adapter stores it in Chat state (`webex:dm-room:<personId>`, kept for 30 days after the DM was last active) for every instance to read. DM thread IDs name the person, not the bot, so if several bots share one state store, give each its own `keyPrefix`.
+Webex needs the DM's room ID for edits and history. The adapter stores it in Chat state for every instance to read (`webex:dm-room:<personId>`, kept for 30 days after the DM was last active), and asks Webex for it when the entry is missing. As with Chat's own keys, if several bots share one state store, give each its own `keyPrefix`.
+
+### Channel visibility
+
+`thread.channelVisibility` (Chat's `adapter.getChannelVisibility(threadId)`) tells handlers who can read a conversation:
+
+| Value | When |
+| --- | --- |
+| `"external"` | Someone from another Webex organization than the bot's has posted or clicked a card there (checked first) |
+| `"private"` | A DM with someone from the bot's organization, or a group space that isn't public |
+| `"workspace"` | A public space: anyone in its organization can find and join it (Webex's `isPublic`) |
+| `"unknown"` | The adapter hasn't seen the room, or last looked it up more than a day ago |
+
+Before an incoming message or card action reaches your handlers, the adapter looks the room up once (`GET /rooms/{id}`) and caches its type and `isPublic` in Chat state for a day (`webex:room:<roomId>`). `fetchThread` and `fetchChannelInfo` refresh it. If the lookup fails, the event is still delivered and the value is `"unknown"`. A room is marked `"external"` under its own key (`webex:room-external:<roomId>`) for 30 days after the bot last saw someone from another organization there, so refreshing the room's info doesn't clear it. `"external"` only reflects people the bot has seen: a space someone from another organization joined but hasn't written in yet still reads as `"private"` or `"workspace"`.
 
 ### Errors
 

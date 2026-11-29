@@ -1,6 +1,6 @@
 {
   "name": "@bitbasti/chat-adapter-webex",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Webex adapter for Chat SDK",
   "type": "module",
   "main": "./dist/index.js",
