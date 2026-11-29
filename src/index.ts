@@ -40,7 +40,12 @@ import {
 } from "chat";
 import { cardToFallbackText, cardToWebexAdaptiveCard } from "./cards";
 import { WebexFormatConverter } from "./markdown";
-import { uuidOf, WebexMercury, type MercurySocketFactory } from "./websocket";
+import {
+  type MercuryEvent,
+  type MercurySocketFactory,
+  uuidOf,
+  WebexMercury,
+} from "./websocket";
 import {
   extractWebexModalValues,
   modalToFallbackText,
@@ -217,15 +222,41 @@ export interface WebexAdapterConfig {
   /** Shared secret for HMAC-SHA1 webhook signature verification. */
   webhookSecret?: string;
   /**
-   * Websocket mode (see `startWebSocket`): the WDM devices endpoint to register with
-   * (default: Webex's public one).
+   * How events arrive: `"webhook"` (default) through `handleWebhook`, or `"websocket"` over a
+   * connection the bot opens to Webex, so it needs no public URL. In websocket mode
+   * `initialize()` connects, `disconnect()` closes the connection, and `handleWebhook` accepts
+   * only events forwarded by `startWebSocketListener`.
+   */
+  mode?: WebexAdapterMode;
+  /**
+   * Shared secret that authenticates events `startWebSocketListener` forwards to
+   * `handleWebhook` (header `x-webex-websocket-token`). Default: the bot token.
+   */
+  webSocketForwardingSecret?: string;
+  /**
+   * Websocket: the WDM devices endpoint to register with (default: the one Webex's service
+   * catalog lists for the bot's org).
    */
   devicesUrl?: string;
-  /** Websocket mode: the device name Webex lists for this bot connection. */
+  /** Websocket: the device name Webex lists for this bot connection. */
   deviceName?: string;
-  /** Websocket mode: opens the socket (default: the global `WebSocket`). For tests and proxies. */
+  /** Websocket: opens the socket (default: the global `WebSocket`). For tests and proxies. */
   createSocket?: MercurySocketFactory;
 }
+
+/** How the adapter receives events. */
+export type WebexAdapterMode = "webhook" | "websocket";
+
+/** An event `startWebSocketListener` forwards to the webhook endpoint. */
+export interface WebexForwardedWebSocketEvent {
+  event: MercuryEvent;
+  timestamp: number;
+  type: "websocket_event";
+}
+
+const WEBSOCKET_FORWARDING_HEADER = "x-webex-websocket-token";
+/** How long an event id from the websocket is remembered, so overlapping listeners handle it once. */
+const WEBSOCKET_DEDUPE_MS = 10 * 60 * 1000;
 
 export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
   readonly name = WEBEX_PREFIX;
@@ -255,11 +286,15 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
   private botIdentityAttemptAt?: number;
   private botIdentityRequest?: Promise<void>;
   private readonly config: WebexAdapterConfig;
+  private readonly mode: WebexAdapterMode;
+  private readonly webSocketForwardingSecret: string;
   private mercury?: WebexMercury;
 
   constructor(config: WebexAdapterConfig) {
     this.config = config;
+    this.mode = config.mode ?? "webhook";
     this.botToken = config.botToken;
+    this.webSocketForwardingSecret = config.webSocketForwardingSecret ?? config.botToken;
     this.webhookSecret = config.webhookSecret;
     this.logger = config.logger;
     this.baseUrl = config.baseUrl ?? DEFAULT_WEBEX_BASE_URL;
@@ -278,6 +313,9 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
   async initialize(chat: ChatInstance): Promise<void> {
     this.chat = chat;
     await this.ensureBotIdentity();
+    if (this.mode === "websocket") {
+      await this.startWebSocketMode();
+    }
   }
 
   /**
@@ -333,6 +371,16 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     request: Request,
     options?: WebhookOptions
   ): Promise<Response> {
+    const forwardingToken = request.headers.get(WEBSOCKET_FORWARDING_HEADER);
+    if (forwardingToken !== null) {
+      return this.handleForwardedWebSocketEvent(request, forwardingToken, options);
+    }
+    if (this.mode === "websocket") {
+      return new Response("Webhooks are disabled in websocket mode", {
+        status: 405,
+      });
+    }
+
     const body = await request.text();
     if (
       !this.verifyWebhookSignature(
@@ -372,6 +420,9 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
   ): Promise<void> {
     try {
       await this.ensureBotIdentity();
+      if (source === "websocket" && !(await this.firstDelivery(payload))) {
+        return;
+      }
       if (payload.resource === "messages" && payload.event === "created") {
         await this.handleMessageCreatedWebhook(payload, options);
       } else if (
@@ -390,45 +441,251 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
   }
 
   /**
-   * Receives messages and card actions over Webex's websocket instead of webhooks, so the bot
-   * needs no public URL: it registers a device, connects out to Webex and keeps the connection up
-   * (pings, reconnects with backoff). Events go through the same handling as webhooks. Call after
-   * `chat.initialize()`; resolves once connected, and rejects if Webex refuses the token.
+   * True the first time an event from the websocket is seen. Two listeners overlap (one cron run
+   * starts before the last one stops), and each has its own device, so both get every event.
    */
-  async startWebSocket(): Promise<void> {
-    if (!this.chat) {
-      throw new ValidationError(
-        "webex",
-        "Initialize the Chat instance (chat.initialize()) before startWebSocket()."
-      );
+  private async firstDelivery(payload: WebexWebhookPayload): Promise<boolean> {
+    const id = payload.data?.id;
+    const state = this.chat?.getState();
+    if (!(id && state)) {
+      return true;
     }
-    await this.ensureBotIdentity();
-    this.mercury ??= new WebexMercury({
+    const lock = await state.acquireLock(
+      `webex:websocket-event:${payload.resource}:${id}`,
+      WEBSOCKET_DEDUPE_MS
+    );
+    return lock !== null;
+  }
+
+  private async handleForwardedWebSocketEvent(
+    request: Request,
+    token: string,
+    options?: WebhookOptions
+  ): Promise<Response> {
+    if (!this.constantTimeEqual(token, this.webSocketForwardingSecret)) {
+      this.logger.warn("Invalid websocket forwarding token");
+      return new Response("Invalid websocket token", { status: 401 });
+    }
+    let forwarded: Partial<WebexForwardedWebSocketEvent>;
+    try {
+      forwarded = JSON.parse(await request.text()) as Partial<WebexForwardedWebSocketEvent>;
+    } catch {
+      return new Response("Invalid JSON", { status: 400 });
+    }
+    const event = forwarded?.event;
+    if (
+      forwarded?.type !== "websocket_event" ||
+      !event ||
+      (event.resource !== "messages" && event.resource !== "attachmentActions") ||
+      typeof event.id !== "string"
+    ) {
+      return new Response("Invalid websocket event", { status: 400 });
+    }
+    if (!this.chat) {
+      this.logger.warn("Chat instance not initialized, ignoring forwarded websocket event");
+      return new Response("ok", { status: 200 });
+    }
+    this.logger.debug("Webex forwarded websocket event received", {
+      resource: event.resource,
+    });
+    const task = this.dispatch(this.webSocketPayload(event), options, "websocket");
+    if (options?.waitUntil) {
+      options.waitUntil(task);
+    }
+    return new Response("ok", { status: 200 });
+  }
+
+  private webSocketPayload(event: MercuryEvent): WebexWebhookPayload {
+    return {
+      resource: event.resource,
+      event: "created",
+      actorId: event.actorId,
+      data: { id: event.id, roomId: event.roomId },
+    };
+  }
+
+  private createMercury(onEvent: (event: MercuryEvent) => Promise<void>): WebexMercury {
+    return new WebexMercury({
       token: this.botToken,
       logger: this.logger,
       devicesUrl: this.config.devicesUrl,
       deviceName: this.config.deviceName ?? `chat-sdk-${this._userName}`,
       createSocket: this.config.createSocket,
       selfUuid: () => (this._botUserId ? uuidOf(this._botUserId) : undefined),
-      onEvent: (event) =>
-        this.dispatch({
-          resource: event.resource,
-          event: "created",
-          actorId: event.actorId,
-          data: { id: event.id, roomId: event.roomId },
-        }, undefined, "websocket"),
+      orgUuid: () => (this.botOrgId ? uuidOf(this.botOrgId) : undefined),
+      onEvent,
     });
-    await this.mercury.start();
   }
 
-  /** Closes the websocket and removes its device from Webex. */
-  async stopWebSocket(): Promise<void> {
-    await this.mercury?.stop();
+  /**
+   * The bot's org, to find its WDM host. `/people/me` is skipped when `botUserId` is
+   * configured, so websocket connections ask for it themselves.
+   */
+  private async ensureBotOrg(): Promise<void> {
+    await this.ensureBotIdentity();
+    if (this.botOrgId) {
+      return;
+    }
+    try {
+      const me = await this.webexRequest<WebexPerson>("/people/me", { method: "GET" });
+      this.botOrgId = me.orgId;
+    } catch (error) {
+      this.logger.warn("Could not fetch the Webex bot's org", { error });
+    }
   }
 
-  /** Whether the websocket is connected right now. */
-  get webSocketConnected(): boolean {
-    return this.mercury?.connected ?? false;
+  /**
+   * Websocket mode: registers a device, connects out to Webex and keeps the connection up (pings,
+   * reconnects with backoff). Events go through the same handling as webhooks. Called by
+   * `initialize()`; resolves once connected, and rejects if Webex refuses the token.
+   */
+  protected async startWebSocketMode(): Promise<void> {
+    if (this.mercury) {
+      return;
+    }
+    await this.ensureBotOrg();
+    if (this.mercury) {
+      return;
+    }
+    const mercury = this.createMercury((event) =>
+      this.dispatch(this.webSocketPayload(event), undefined, "websocket")
+    );
+    this.mercury = mercury;
+    try {
+      await mercury.start();
+    } catch (error) {
+      if (this.mercury === mercury) {
+        this.mercury = undefined;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Starts a websocket listener for serverless functions, where no connection outlives a request.
+   * It connects for `durationMs`, acks each event, and forwards it to `webhookUrl` with the
+   * `x-webex-websocket-token` header, where `handleWebhook` handles it; without `webhookUrl` it
+   * handles events itself. Run it from a cron job that starts a new one before the last one stops.
+   *
+   * @param options - Webhook options with the `waitUntil` that keeps the function alive
+   * @param durationMs - How long to listen (default: 180000 ms = 3 minutes)
+   * @param abortSignal - Stops the listener early
+   * @param webhookUrl - Where to forward events (the route that calls `handleWebhook`)
+   */
+  async startWebSocketListener(
+    options: WebhookOptions,
+    durationMs = 180_000,
+    abortSignal?: AbortSignal,
+    webhookUrl?: string
+  ): Promise<Response> {
+    if (!options.waitUntil) {
+      return new Response("waitUntil not provided", { status: 500 });
+    }
+    this.logger.info("Starting Webex websocket listener", {
+      durationMs,
+      webhookUrl: webhookUrl ? "configured" : "not configured",
+    });
+    options.waitUntil(
+      this.runWebSocketListener(durationMs, abortSignal, webhookUrl, options)
+    );
+    return new Response(
+      JSON.stringify({
+        status: "listening",
+        durationMs,
+        message: `Websocket listener started, will run for ${durationMs / 1000} seconds`,
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  }
+
+  /** Runs one listener for `durationMs`, then disconnects and deletes its device. */
+  protected async runWebSocketListener(
+    durationMs: number,
+    abortSignal?: AbortSignal,
+    webhookUrl?: string,
+    options?: WebhookOptions
+  ): Promise<void> {
+    await this.ensureBotOrg();
+    const mercury = this.createMercury((event) =>
+      webhookUrl
+        ? this.forwardWebSocketEvent(webhookUrl, {
+            type: "websocket_event",
+            event,
+            timestamp: Date.now(),
+          })
+        : this.dispatch(this.webSocketPayload(event), options, "websocket")
+    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const done = new Promise<void>((resolve) => {
+      if (abortSignal?.aborted) {
+        resolve();
+        return;
+      }
+      timer = setTimeout(resolve, durationMs);
+      abortSignal?.addEventListener(
+        "abort",
+        () => {
+          this.logger.info("Webex websocket listener received abort signal");
+          resolve();
+        },
+        { once: true }
+      );
+    });
+    try {
+      await Promise.race([
+        mercury
+          .start()
+          .then(() => this.logger.info("Webex websocket listener connected")),
+        done,
+      ]);
+      await done;
+      this.logger.info("Webex websocket listener duration elapsed, disconnecting");
+    } catch (error) {
+      this.logger.error("Webex websocket listener error", { error: String(error) });
+    } finally {
+      clearTimeout(timer);
+      await mercury.stop();
+      this.logger.info("Webex websocket listener stopped");
+    }
+  }
+
+  /** Posts one event to the webhook endpoint. Logs failures; never throws. */
+  protected async forwardWebSocketEvent(
+    webhookUrl: string,
+    event: WebexForwardedWebSocketEvent
+  ): Promise<void> {
+    try {
+      const response = await fetch(webhookUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          [WEBSOCKET_FORWARDING_HEADER]: this.webSocketForwardingSecret,
+        },
+        body: JSON.stringify(event),
+      });
+      if (!response.ok) {
+        this.logger.error("Failed to forward websocket event", {
+          resource: event.event.resource,
+          status: response.status,
+          error: await response.text(),
+        });
+      }
+    } catch (error) {
+      this.logger.error("Error forwarding websocket event", {
+        resource: event.event.resource,
+        error: String(error),
+      });
+    }
+  }
+
+  /** Closes the websocket (websocket mode) and deletes its device. No-op otherwise. */
+  async disconnect(): Promise<void> {
+    const mercury = this.mercury;
+    this.mercury = undefined;
+    if (mercury) {
+      await mercury.stop();
+      this.logger.info("Webex websocket disconnected");
+    }
   }
 
   private async handleMessageCreatedWebhook(
@@ -2745,6 +3002,10 @@ export function createWebexAdapter(
     baseUrl: config?.baseUrl ?? process.env.WEBEX_BASE_URL,
     userName: config?.userName ?? process.env.WEBEX_BOT_USERNAME,
     botUserId: config?.botUserId,
+    mode: config?.mode,
+    webSocketForwardingSecret:
+      config?.webSocketForwardingSecret ??
+      process.env.WEBEX_WEBSOCKET_FORWARDING_SECRET,
     devicesUrl: config?.devicesUrl,
     deviceName: config?.deviceName,
     createSocket: config?.createSocket,
@@ -2765,7 +3026,6 @@ export {
   ValidationError,
 } from "./shared";
 export { WebexFormatConverter } from "./markdown";
-export { restId, uuidOf } from "./websocket";
 export type { MercuryEvent, MercurySocket, MercurySocketFactory } from "./websocket";
 export type {
   WebexAttachmentAction,

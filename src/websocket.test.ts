@@ -1,8 +1,8 @@
 import { ConsoleLogger } from "chat";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createWebexAdapter } from "./index";
-import { jsonResponse } from "./test-utils";
-import { type MercuryEvent, type MercurySocket, restId, uuidOf, WebexMercury } from "./websocket";
+import { createInMemoryStateAdapter, jsonResponse } from "./test-utils";
+import { type MercuryEvent, type MercurySocket, restId, socketUrl, uuidOf, WebexMercury } from "./websocket";
 
 type Listener = (event: { data?: unknown; code?: number; reason?: string }) => void;
 
@@ -10,6 +10,7 @@ class FakeSocket implements MercurySocket {
   readyState = 0;
   sent: Array<Record<string, unknown>> = [];
   private listeners = new Map<string, Listener[]>();
+  binaryType = "blob";
   constructor(readonly url: string) {}
   addEventListener(type: string, l: Listener) {
     this.listeners.set(type, [...(this.listeners.get(type) ?? []), l]);
@@ -54,7 +55,10 @@ function activity(verb: string, actor = USER_UUID) {
   };
 }
 
-function setup(fetchImpl: (url: string, init?: RequestInit) => Promise<Response>) {
+function setup(
+  fetchImpl: (url: string, init?: RequestInit) => Promise<Response>,
+  extra: Partial<ConstructorParameters<typeof WebexMercury>[0]> = {}
+) {
   const sockets: FakeSocket[] = [];
   const events: MercuryEvent[] = [];
   const fetchMock = vi.fn(fetchImpl);
@@ -71,6 +75,7 @@ function setup(fetchImpl: (url: string, init?: RequestInit) => Promise<Response>
     onEvent: (e) => {
       events.push(e);
     },
+    ...extra,
   });
   return { m, sockets, events, fetchMock };
 }
@@ -86,7 +91,12 @@ describe("ids", () => {
     expect(Buffer.from(id, "base64").toString()).toBe(`ciscospark://us/MESSAGE/${MSG_UUID}`);
     expect(id.endsWith("=")).toBe(false);
     expect(uuidOf(restId("PEOPLE", BOT_UUID))).toBe(BOT_UUID);
+    expect(uuidOf(restId("MESSAGE", MSG_UUID, "urn:TEAM:us-west-2_r"))).toBe(MSG_UUID);
     expect(uuidOf("not-an-id")).toBe("not-an-id");
+  });
+
+  it("asks for text frames", () => {
+    expect(socketUrl("wss://m.example/ws?x=1")).toBe("wss://m.example/ws?x=1&outboundWireFormat=text&bufferStates=true&aliasHttpStatus=true");
   });
 });
 
@@ -94,13 +104,14 @@ describe("WebexMercury", () => {
   it("registers a device, authorizes, acks and reports messages by REST id", async () => {
     const { m, sockets, events, fetchMock } = setup(async (url) => {
       if (url.includes("/devices")) return device();
-      if (url.includes(`/messages/${MSG_UUID}`)) return jsonResponse({ id: "REST-MSG-ID" });
+      if (url.includes(`/messages/${MSG_UUID}`)) return jsonResponse({ id: "REST-MSG-ID", roomId: "REST-ROOM", personId: "REST-PERSON" });
       return new Response("", { status: 404 });
     });
     const started = m.start();
     await flush();
     const s = sockets[0];
-    expect(s.url).toBe("wss://mercury.example/ws");
+    expect(s.url).toBe("wss://mercury.example/ws?outboundWireFormat=text&bufferStates=true&aliasHttpStatus=true");
+    expect(s.binaryType).toBe("arraybuffer");
     expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ deviceType: "DESKTOP" });
     s.open();
     expect(s.sent[0]).toMatchObject({ type: "authorization", data: { token: "Bearer tok" } });
@@ -109,13 +120,13 @@ describe("WebexMercury", () => {
     await flush();
     expect(s.sent).toContainEqual({ type: "ack", messageId: "evt-1" });
     expect(fetchMock.mock.calls[1][0]).toBe(`https://conv-a.wbx2.com/conversation/api/v1/messages/${MSG_UUID}`);
-    expect(events).toEqual([{ resource: "messages", id: "REST-MSG-ID", roomId: restId("ROOM", ROOM_UUID), actorId: restId("PEOPLE", USER_UUID) }]);
+    expect(events).toEqual([{ resource: "messages", id: "REST-MSG-ID", roomId: "REST-ROOM", actorId: "REST-PERSON" }]);
     expect(m.connected).toBe(true);
   });
 
   it("falls back to the computed id, maps card actions and skips its own and other activities", async () => {
     const { m, sockets, events } = setup(async (url) => (url.includes("/devices") ? device() : new Response("", { status: 500 })));
-    void m.start();
+    m.start().catch(() => {});
     await flush();
     const s = sockets[0];
     s.open();
@@ -126,6 +137,61 @@ describe("WebexMercury", () => {
     await flush();
     await flush();
     expect(events).toEqual([{ resource: "attachmentActions", id: restId("ATTACHMENT_ACTION", MSG_UUID), roomId: restId("ROOM", ROOM_UUID), actorId: restId("PEOPLE", USER_UUID) }]);
+  });
+
+  it("registers on the WDM host the service catalog lists for the org", async () => {
+    const { m, sockets, fetchMock } = setup(
+      async (url) => {
+        if (url.startsWith("https://u2c.wbx2.com/")) return jsonResponse({ serviceLinks: { wdm: "https://wdm-r.example/wdm/api/v1" } });
+        if (url.includes("/devices")) return device();
+        return new Response("", { status: 404 });
+      },
+      { orgUuid: () => "org-uuid" }
+    );
+    m.start().catch(() => {});
+    await flush();
+    await flush();
+    expect(fetchMock.mock.calls[0][0]).toBe("https://u2c.wbx2.com/u2c/api/v1/limited/catalog?format=hostmap&orgId=org-uuid");
+    expect(fetchMock.mock.calls[1][0]).toBe("https://wdm-r.example/wdm/api/v1/devices");
+    expect(sockets).toHaveLength(1);
+    await m.stop();
+  });
+
+  it("falls back to the default WDM host when the catalog fails", async () => {
+    const { m, fetchMock } = setup(
+      async (url) => (url.includes("/devices") ? device() : new Response("", { status: 500 })),
+      { orgUuid: () => "org-uuid" }
+    );
+    m.start().catch(() => {});
+    await flush();
+    await flush();
+    expect(fetchMock.mock.calls[1][0]).toBe("https://wdm-a.wbx2.com/wdm/api/v1/devices");
+    await m.stop();
+  });
+
+  it("reads binary frames and treats the buffer-state event as connected", async () => {
+    const { m, sockets, events } = setup(async (url) => {
+      if (url.includes("/devices")) return device();
+      if (url.includes(`/messages/${MSG_UUID}`)) return jsonResponse({ id: "REST-MSG-ID" });
+      return new Response("", { status: 404 });
+    });
+    const started = m.start();
+    await flush();
+    const s = sockets[0];
+    s.open();
+    s.emit("message", { data: new TextEncoder().encode(JSON.stringify({ id: "b1", data: { eventType: "mercury.buffer_state" } })).buffer });
+    await started;
+    s.emit("message", { data: new TextEncoder().encode(JSON.stringify(activity("share"))) });
+    await vi.waitFor(() => expect(events).toHaveLength(1));
+    expect(s.sent).toContainEqual({ type: "ack", messageId: "b1" });
+    await m.stop();
+  });
+
+  it("rejects a pending start when stopped first", async () => {
+    const { m } = setup(async () => new Promise<Response>(() => {}));
+    const started = m.start();
+    await m.stop();
+    await expect(started).rejects.toThrow(/stopped/);
   });
 
   it("rejects the start when Webex refuses the token", async () => {
@@ -144,7 +210,7 @@ describe("WebexMercury", () => {
       }
       return new Response("", { status: 404 });
     });
-    void m.start();
+    m.start().catch(() => {});
     await vi.advanceTimersByTimeAsync(0);
     sockets[0].open();
     sockets[0].close(1006, "network");
@@ -162,7 +228,7 @@ describe("WebexMercury", () => {
   it("closes a connection that stops answering pings", async () => {
     vi.useFakeTimers();
     const { m, sockets } = setup(async (url) => (url.includes("/devices") ? device() : new Response("", { status: 404 })));
-    void m.start();
+    m.start().catch(() => {});
     await vi.advanceTimersByTimeAsync(0);
     sockets[0].open();
     await vi.advanceTimersByTimeAsync(15_000);
@@ -174,7 +240,7 @@ describe("WebexMercury", () => {
 
   it("stop closes the socket and deletes the device", async () => {
     const { m, sockets, fetchMock } = setup(async (url) => (url.includes("/devices") ? device() : new Response("", { status: 204 })));
-    void m.start();
+    m.start().catch(() => {});
     await flush();
     sockets[0].open();
     await m.stop();
@@ -186,26 +252,27 @@ describe("WebexMercury", () => {
 });
 
 describe("adapter websocket mode", () => {
-  it("needs an initialized Chat instance", async () => {
-    const adapter = createWebexAdapter({ botToken: "t", botUserId: restId("PEOPLE", BOT_UUID), logger });
-    await expect(adapter.startWebSocket()).rejects.toThrow(/initialize/);
-    expect(adapter.webSocketConnected).toBe(false);
-  });
+  const REST_MSG = { id: "msg-1", roomId: "room-1", roomType: "direct", personId: "user-1", personEmail: "u@example.com", text: "hi", created: "2026-11-29T00:00:00.000Z" };
 
-  it("hands websocket messages to Chat like webhooks", async () => {
+  function stubWebex() {
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (url.startsWith("https://u2c.wbx2.com/")) return jsonResponse({ serviceLinks: { wdm: "https://wdm.example/wdm/api/v1" } });
+      if (url.endsWith("/devices")) return device();
+      if (url.startsWith("https://wdm.example/devices/")) return new Response(null, { status: 204 });
+      if (url.includes(`/conversation/api/v1/messages/${MSG_UUID}`)) return jsonResponse(REST_MSG);
+      if (url.endsWith("/messages/msg-1")) return jsonResponse(REST_MSG);
+      if (url.endsWith("/people/me")) return jsonResponse({ id: restId("PEOPLE", BOT_UUID), orgId: "org-1", displayName: "Bot" });
+      if (url.includes("/people/")) return jsonResponse({ id: "user-1", displayName: "User", orgId: "org-1" });
+      if (url.includes("/rooms/")) return jsonResponse({ id: "room-1", type: "direct", isPublic: false });
+      if (url === "https://app.example/api/webhooks/webex") return new Response("ok");
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+
+  async function makeAdapter(config: Parameters<typeof createWebexAdapter>[0] = {}) {
     const sockets: FakeSocket[] = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) => {
-        if (url.includes("/devices")) return device();
-        if (url.includes(`/conversation/api/v1/messages/${MSG_UUID}`)) return jsonResponse({ id: "msg-1" });
-        if (url.endsWith("/messages/msg-1"))
-          return jsonResponse({ id: "msg-1", roomId: "room-1", roomType: "direct", personId: "user-1", personEmail: "u@example.com", text: "hi", created: "2026-11-29T00:00:00.000Z" });
-        if (url.includes("/people/")) return jsonResponse({ id: "user-1", displayName: "User" });
-        if (url.includes("/rooms/")) return jsonResponse({ id: "room-1", type: "direct" });
-        return jsonResponse({});
-      })
-    );
     const adapter = createWebexAdapter({
       botToken: "t",
       botUserId: restId("PEOPLE", BOT_UUID),
@@ -213,28 +280,151 @@ describe("adapter websocket mode", () => {
       createSocket: (url) => {
         const s = new FakeSocket(url);
         sockets.push(s);
+        // Webex confirms the authorization with a buffer-state event.
+        queueMicrotask(() => {
+          s.open();
+          s.receive({ id: `buf-${sockets.length}`, data: { eventType: "mercury.buffer_state" } });
+        });
         return s;
       },
+      ...config,
     });
     const processMessage = vi.fn();
-    const store = new Map<string, unknown>();
-    const state = {
-      get: async (k: string) => store.get(k) ?? null,
-      set: async (k: string, v: unknown) => void store.set(k, v),
-      delete: async (k: string) => void store.delete(k),
-      setIfNotExists: async (k: string, v: unknown) => (store.has(k) ? false : (store.set(k, v), true)),
-    };
-    await adapter.initialize({ getState: () => state, getLogger: () => logger, processMessage } as never);
-    const started = adapter.startWebSocket();
-    await flush();
-    sockets[0].open();
+    const state = createInMemoryStateAdapter();
+    await state.connect();
+    const chat = { getState: () => state, getLogger: () => logger, processMessage };
+    return { adapter, sockets, processMessage, chat };
+  }
+
+  const forwarded = (body: unknown, token = "t") =>
+    new Request("https://app.example/api/webhooks/webex", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-webex-websocket-token": token },
+      body: typeof body === "string" ? body : JSON.stringify(body),
+    });
+  const event = { type: "websocket_event", event: { resource: "messages", id: "msg-1" }, timestamp: 1 };
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("connects in initialize, hands events to Chat like webhooks, and disconnects", async () => {
+    const fetchMock = stubWebex();
+    const { adapter, sockets, processMessage, chat } = await makeAdapter({ mode: "websocket" });
+    await adapter.initialize(chat as never);
+    expect(sockets).toHaveLength(1);
+    // botUserId was configured, so the org came from its own /people/me call.
+    expect(fetchMock.mock.calls.some(([url]) => String(url).startsWith("https://u2c.wbx2.com/") && String(url).endsWith("orgId=org-1"))).toBe(true);
     sockets[0].receive(activity("post"));
-    await started;
     await vi.waitFor(() => expect(processMessage).toHaveBeenCalledTimes(1));
     expect(processMessage.mock.calls[0][0]).toBe(adapter);
     expect(processMessage.mock.calls[0][2]).toMatchObject({ text: "hi" });
-    expect(adapter.webSocketConnected).toBe(true);
-    await adapter.stopWebSocket();
-    vi.unstubAllGlobals();
+
+    // The same activity again (a redelivery) is handled once.
+    sockets[0].receive({ ...activity("post"), id: "evt-2" });
+    await flush();
+    await flush();
+    expect(processMessage).toHaveBeenCalledTimes(1);
+
+    await adapter.disconnect();
+    expect(sockets[0].readyState).toBe(3);
+    expect(fetchMock).toHaveBeenCalledWith("https://wdm.example/devices/d1", expect.objectContaining({ method: "DELETE" }));
+  });
+
+  it("refuses plain webhooks in websocket mode", async () => {
+    stubWebex();
+    const { adapter } = await makeAdapter({ mode: "websocket" });
+    const res = await adapter.handleWebhook(new Request("https://app.example/", { method: "POST", body: "{}" }));
+    expect(res.status).toBe(405);
+  });
+
+  it("doesn't connect in webhook mode, and disconnect is a no-op", async () => {
+    stubWebex();
+    const { adapter, sockets, chat } = await makeAdapter();
+    await adapter.initialize(chat as never);
+    expect(sockets).toHaveLength(0);
+    await adapter.disconnect();
+  });
+
+  it("accepts forwarded events only with the forwarding secret", async () => {
+    stubWebex();
+    const { adapter, processMessage, chat } = await makeAdapter({ webSocketForwardingSecret: "s3cret" });
+    await adapter.initialize(chat as never);
+    expect((await adapter.handleWebhook(forwarded(event, "t"))).status).toBe(401);
+    expect((await adapter.handleWebhook(forwarded("{", "s3cret"))).status).toBe(400);
+    expect((await adapter.handleWebhook(forwarded({ ...event, event: { resource: "rooms", id: "x" } }, "s3cret"))).status).toBe(400);
+    const tasks: Promise<unknown>[] = [];
+    const res = await adapter.handleWebhook(forwarded(event, "s3cret"), { waitUntil: (t) => void tasks.push(t) });
+    expect(res.status).toBe(200);
+    await Promise.all(tasks);
+    expect(processMessage).toHaveBeenCalledTimes(1);
+    // An overlapping listener forwards the same event: handled once.
+    await adapter.handleWebhook(forwarded(event, "s3cret"), { waitUntil: (t) => void tasks.push(t) });
+    await Promise.all(tasks);
+    expect(processMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("accepts forwarded events in websocket mode too, with the bot token by default", async () => {
+    stubWebex();
+    const { adapter, processMessage, chat } = await makeAdapter({ mode: "websocket" });
+    await adapter.initialize(chat as never);
+    const tasks: Promise<unknown>[] = [];
+    expect((await adapter.handleWebhook(forwarded(event), { waitUntil: (t) => void tasks.push(t) })).status).toBe(200);
+    await Promise.all(tasks);
+    expect(processMessage).toHaveBeenCalledTimes(1);
+    await adapter.disconnect();
+  });
+
+  it("listener needs waitUntil", async () => {
+    stubWebex();
+    const { adapter } = await makeAdapter();
+    expect((await adapter.startWebSocketListener({}, 1000)).status).toBe(500);
+  });
+
+  it("listener forwards events to the webhook URL for its duration, then deletes its device", async () => {
+    const fetchMock = stubWebex();
+    const { adapter, sockets, processMessage, chat } = await makeAdapter({ webSocketForwardingSecret: "s3cret" });
+    await adapter.initialize(chat as never);
+    const tasks: Promise<unknown>[] = [];
+    const res = await adapter.startWebSocketListener({ waitUntil: (t) => void tasks.push(t) }, 200, undefined, "https://app.example/api/webhooks/webex");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ status: "listening", durationMs: 200 });
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    await vi.waitFor(() => expect(sockets[0].readyState).toBe(1));
+    sockets[0].receive(activity("post"));
+    await vi.waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        "https://app.example/api/webhooks/webex",
+        expect.objectContaining({ method: "POST", headers: expect.objectContaining({ "x-webex-websocket-token": "s3cret" }) })
+      )
+    );
+    const call = fetchMock.mock.calls.find(([url]) => url === "https://app.example/api/webhooks/webex");
+    expect(JSON.parse(String(call?.[1]?.body))).toMatchObject({ type: "websocket_event", event: { resource: "messages", id: "msg-1" } });
+    expect(processMessage).not.toHaveBeenCalled();
+    await Promise.all(tasks);
+    expect(sockets[0].readyState).toBe(3);
+    expect(fetchMock).toHaveBeenCalledWith("https://wdm.example/devices/d1", expect.objectContaining({ method: "DELETE" }));
+  });
+
+  it("listener without a webhook URL handles events itself, and stops on abort", async () => {
+    stubWebex();
+    const { adapter, sockets, processMessage, chat } = await makeAdapter();
+    await adapter.initialize(chat as never);
+    const tasks: Promise<unknown>[] = [];
+    const abort = new AbortController();
+    await adapter.startWebSocketListener({ waitUntil: (t) => void tasks.push(t) }, 60_000, abort.signal);
+    await vi.waitFor(() => expect(sockets[0]?.readyState).toBe(1));
+    sockets[0].receive(activity("post"));
+    await vi.waitFor(() => expect(processMessage).toHaveBeenCalledTimes(1));
+    abort.abort();
+    await Promise.all(tasks);
+    expect(sockets[0].readyState).toBe(3);
+  });
+
+  it("listener stops when Webex refuses the token", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => (url.endsWith("/devices") ? new Response("", { status: 401 }) : jsonResponse({ orgId: "org-1" }))));
+    const { adapter, sockets } = await makeAdapter();
+    const tasks: Promise<unknown>[] = [];
+    await adapter.startWebSocketListener({ waitUntil: (t) => void tasks.push(t) }, 60_000);
+    await Promise.all(tasks);
+    expect(sockets).toHaveLength(0);
   });
 });

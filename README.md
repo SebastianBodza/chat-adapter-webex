@@ -41,6 +41,7 @@ bot.onNewMention(async (thread, message) => {
 | `WEBEX_WEBHOOK_SECRET` | Recommended | Shared secret for webhook signature verification |
 | `WEBEX_BASE_URL` | No | Override the Webex API base URL (default: `https://webexapis.com/v1`) |
 | `WEBEX_BOT_USERNAME` | No | Override the bot display name |
+| `WEBEX_WEBSOCKET_FORWARDING_SECRET` | No | Authenticates events the serverless websocket listener forwards (default: the bot token) |
 
 ## Configuration
 
@@ -52,9 +53,11 @@ bot.onNewMention(async (thread, message) => {
 | `userName` | `string` | `"webex-bot"` | Bot display name (overridden by the bot's Webex profile on initialization) |
 | `botUserId` | `string` | Auto-detected via `/people/me` | Webex person ID of the bot (skips the `/people/me` call if provided). If the lookup fails at startup, webhooks retry it at most once a minute |
 | `logger` | `Logger` | `ConsoleLogger` | Custom logger instance |
-| `devicesUrl` | `string` | Webex's WDM endpoint | Websocket mode: where the bot registers its device |
-| `deviceName` | `string` | `"chat-sdk-<userName>"` | Websocket mode: the device name Webex lists |
-| `createSocket` | `(url) => WebSocket` | global `WebSocket` | Websocket mode: opens the socket (tests, proxies) |
+| `mode` | `"webhook" \| "websocket"` | `"webhook"` | How events arrive: webhooks, or a websocket the bot opens to Webex (see [Websocket mode](#websocket-mode-no-public-url)) |
+| `webSocketForwardingSecret` | `string` | `WEBEX_WEBSOCKET_FORWARDING_SECRET`, else the bot token | Shared secret for events the websocket listener forwards to `handleWebhook` |
+| `devicesUrl` | `string` | The WDM host Webex's service catalog lists for the bot's org | Websocket: where the bot registers its device |
+| `deviceName` | `string` | `"chat-sdk-<userName>"` | Websocket: the device name Webex lists |
+| `createSocket` | `(url) => WebSocket` | global `WebSocket` | Websocket: opens the socket (tests, proxies) |
 
 ## Platform setup
 
@@ -71,27 +74,79 @@ bot.onNewMention(async (thread, message) => {
 
 > See the [Webex Webhooks Guide](https://developer.webex.com/messaging/docs/api/guides/webhooks) for details on webhook registration.
 
-### Without a public URL: websocket mode
+## Websocket mode (no public URL)
 
-A bot that can't be reached from the internet (a laptop, a server behind a firewall) can receive messages over Webex's websocket instead of webhooks. It connects out to Webex, as the Webex apps do, so it needs only the bot token and no webhook:
+A bot that can't be reached from the internet (a laptop, a server behind a firewall) can receive messages and card actions over a websocket instead of webhooks. The bot connects out to Webex, so it needs only its token: no public URL and no webhook.
+
+> **Not a documented Webex API.** Webex documents webhooks as the way bots receive events. This mode uses Webex's internal device registration (WDM) and event websocket (Mercury), the same path the Webex apps, the [webex-js-sdk](https://github.com/webex/webex-js-sdk) and the [`webex_bot`](https://github.com/fbradyirl/webex_bot) Python library use. It works with bot tokens today, but Webex can change it without notice. Use webhooks where you can expose a URL.
 
 ```ts
-const webex = createWebexAdapter({ botToken: process.env.WEBEX_BOT_TOKEN! });
-const bot = new Chat({ userName: "mybot", adapters: { webex }, state });
+const bot = new Chat({
+  userName: "mybot",
+  adapters: {
+    webex: createWebexAdapter({ botToken: process.env.WEBEX_BOT_TOKEN!, mode: "websocket" }),
+  },
+  state,
+});
+
 bot.onDirectMessage(async (thread, message) => {
   await thread.post(`You said: ${message.text}`);
 });
 
-await bot.initialize();
-await webex.startWebSocket(); // resolves once connected; rejects if Webex refuses the token
+await bot.initialize(); // connects; rejects if Webex refuses the token
 // on shutdown:
-await webex.stopWebSocket();
+await bot.shutdown(); // closes the socket and deletes the device
 ```
 
-- The adapter registers a device, opens its websocket and acks each event. Events on the socket are encrypted, so it uses only their ids and fetches each message or card action from the REST API, as for a webhook. Handlers, threads and cards work the same as with webhooks.
-- Pings every 15 seconds keep the connection alive; a dropped connection reconnects with backoff (up to 30 s), and a device Webex no longer accepts is registered again. `webSocketConnected` tells whether it is connected right now.
-- Run one websocket per bot token: each connected process gets every event. Don't create a webhook for the same bot as well, or each message arrives twice.
+- `initialize()` registers a device and connects; `chat.shutdown()` calls the adapter's `disconnect()`, which closes the socket and deletes the device. In websocket mode `handleWebhook` answers `405` to plain webhooks, as Slack's socket mode does.
+- Events on the socket are encrypted, so the adapter uses only their ids: it looks each message or card action up through Webex and handles it exactly like a webhook. Handlers, thread IDs, cards and modals are the same as with webhooks.
+- The device is registered on the host Webex's service catalog lists for the bot's org (a device on another region's host connects but receives nothing). Set `devicesUrl` to override it.
+- Pings every 15 seconds keep the connection alive; a dropped connection reconnects with backoff (up to 30 s), and a device Webex no longer accepts is registered again.
+- Every connected device gets every event, so run one connection per bot token, and don't also register a webhook for the bot, or each message arrives twice.
 - Needs a runtime with a global `WebSocket` (Node.js 22+), or pass `createSocket`.
+
+### Websocket mode on serverless (Vercel)
+
+A serverless function can't hold a connection open, so the adapter provides a transient listener, like Slack's `startSocketModeListener` and Discord's `startGatewayListener`:
+
+1. A cron job starts the listener every few minutes.
+2. The listener connects for `durationMs`, acks each event, and forwards it to your webhook route with the `x-webex-websocket-token` header.
+3. Your webhook route hands it to `handleWebhook` as usual, which checks the header against `webSocketForwardingSecret` and handles the event.
+
+Leave `mode` at `"webhook"` for this, so `initialize()` doesn't open a second, long-lived connection. Register no Webex webhook.
+
+```ts
+// app/api/webex/websocket/route.ts
+import { after } from "next/server";
+import { bot } from "@/lib/bot";
+
+export const maxDuration = 800;
+
+export async function GET(request: Request) {
+  if (request.headers.get("authorization") !== `Bearer ${process.env.CRON_SECRET}`) {
+    return new Response("Unauthorized", { status: 401 });
+  }
+
+  await bot.initialize();
+  const webex = bot.getAdapter("webex");
+
+  return webex.startWebSocketListener(
+    { waitUntil: (task: Promise<unknown>) => after(() => task) },
+    600_000, // 10 minutes
+    undefined, // optional AbortSignal
+    `https://${process.env.VERCEL_URL}/api/webhooks/webex`
+  );
+}
+```
+
+```json
+// vercel.json
+{
+  "crons": [{ "path": "/api/webex/websocket", "schedule": "*/9 * * * *" }]
+}
+```
+
+The 9-minute schedule overlaps the 10-minute listener, so there is no gap. While two listeners overlap, both get each event; the adapter handles each message and card action once (it remembers event ids in Chat state for 10 minutes), so use a shared state adapter such as Redis. Set `WEBEX_WEBSOCKET_FORWARDING_SECRET` to a random string; without it the bot token is the shared secret. Without `webhookUrl` the listener handles events itself, in the function that runs it.
 
 ## Features
 
@@ -184,7 +239,9 @@ without making unrelated PRs fail.
 `npm run test:e2e` checks the released behaviour end to end before a release.
 Nothing is mocked: it builds the package, runs the built `dist/` inside a real
 `Chat`, registers real webhooks that reach a local server through a public
-tunnel, and plays the human side with a real Webex user.
+tunnel, and plays the human side with a real Webex user. It then runs the
+websocket suite (`npm run test:e2e:websocket` runs only that), which needs no
+tunnel and registers no webhooks.
 
 ```bash
 cp .env.example .env    # fill in WEBEX_BOT_TOKEN and WEBEX_USER_TOKEN
@@ -220,6 +277,7 @@ very long run can leave older messages behind. `WEBEX_E2E_KEEP=1` keeps the mess
 | `files.e2e.ts` | bot uploads, user uploads fetched by the bot, edit and multi-file rejections |
 | `history.e2e.ts` | `fetchMessage`, thread and channel pages in both directions, `listThreads`, `fetchThread`, `fetchChannelInfo` |
 | `errors-security.e2e.ts` | webhook signature checks on the public endpoint, auth and not-found errors |
+| `websocket.e2e.ts` | websocket mode and the serverless listener: mentions, DMs, card actions, ids matching webhook deliveries, own messages skipped, `405` for plain webhooks, forwarding, device cleanup (own suite, `vitest.e2e-websocket.config.ts`) |
 | `full-journey.e2e.ts` | one conversation end to end: formatted mention, subscribe, card, button, modal (errors, submit), streamed reply, subscribed follow-up, edit, history, unsubscribe, DM hand-off with a file, delete |
 
 In group spaces, a bot receives only the messages that mention it and can

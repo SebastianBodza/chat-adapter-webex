@@ -8,6 +8,6 @@
       "@bitbasti/chat-adapter-webex": ["./dist/index.d.ts"]
     }
   },
-  "include": ["test/e2e/**/*", "vitest.e2e.config.ts"],
+  "include": ["test/e2e/**/*", "vitest.e2e.config.ts", "vitest.e2e-websocket.config.ts"],
   "exclude": ["node_modules", "dist"]
 }

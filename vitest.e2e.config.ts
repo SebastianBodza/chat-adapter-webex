@@ -16,6 +16,8 @@ export default defineConfig({
   test: {
     environment: "node",
     include: ["test/e2e/**/*.e2e.ts"],
+    // Websocket mode has its own suite and setup (`vitest.e2e-websocket.config.ts`).
+    exclude: ["test/e2e/websocket.e2e.ts"],
     globalSetup: ["test/e2e/global-setup.ts"],
     // One webhook server, one tunnel and one space: run files one after another.
     fileParallelism: false,

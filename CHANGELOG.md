@@ -1,10 +1,12 @@
 # @bitbasti/chat-adapter-webex
 
-## Unreleased
+## 0.4.0
 
 ### Minor Changes
 
-- Websocket mode: `startWebSocket()` receives messages and card actions over Webex's websocket (Mercury) instead of webhooks, so a bot needs no public URL. The adapter registers a device, authorizes and acks events, resolves each activity to its REST id and handles it exactly like a webhook. It pings every 15 seconds, reconnects with backoff, and registers a new device when Webex refuses the old one; `stopWebSocket()` closes it and deletes the device. New options `devicesUrl`, `deviceName` and `createSocket`; new exports `restId` and `uuidOf`. See "Without a public URL: websocket mode" in the README.
+- Websocket mode, so a bot needs no public URL: with `mode: "websocket"`, the bot receives messages and card actions over a websocket it opens to Webex instead of webhooks, like Slack's socket mode. `initialize()` registers a device and connects, and `chat.shutdown()` (the adapter's `disconnect()`) closes the socket and deletes the device. Each event is looked up through Webex by id and handled exactly like a webhook. The connection pings every 15 seconds, reconnects with backoff, and registers a new device when Webex refuses the old one. In websocket mode `handleWebhook` answers `405` to plain webhooks. Webex doesn't document this path for bots: it is the device (WDM) and websocket (Mercury) path the Webex apps and SDKs use internally. See "Websocket mode" in the README.
+- For serverless functions, `startWebSocketListener(options, durationMs, abortSignal, webhookUrl)` listens for `durationMs` under `options.waitUntil`, acks each event and forwards it to `webhookUrl` with the `x-webex-websocket-token` header, like Slack's `startSocketModeListener` and Discord's `startGatewayListener`. `handleWebhook` accepts forwarded events whose header matches `webSocketForwardingSecret` (`WEBEX_WEBSOCKET_FORWARDING_SECRET`, default: the bot token), in either mode. Events from overlapping listeners are handled once.
+- New options `mode`, `webSocketForwardingSecret`, `devicesUrl`, `deviceName` and `createSocket`; new types `WebexAdapterMode`, `WebexForwardedWebSocketEvent`, `MercuryEvent`, `MercurySocket` and `MercurySocketFactory`.
 
 ## 0.3.0
 

@@ -5,6 +5,10 @@
  *
  * Each test sets the behaviour it needs on `bot.handlers`, triggers it as the
  * real user (`bot.user`), and waits for the resulting event with `waitFor`.
+ *
+ * `transport` picks how events reach the bot: real webhooks (default), the
+ * adapter's websocket mode, or the serverless websocket listener forwarding to
+ * the local webhook server.
  */
 import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
@@ -22,7 +26,7 @@ import {
 } from "chat";
 import { inject } from "vitest";
 import { readEnv } from "./env";
-import type { E2EContext } from "./global-setup";
+import { type E2EContext, E2E_DEVICE_NAME } from "./global-setup";
 import { eventually, type WebexMessageInfo, WebexClient } from "./webex-rest";
 
 export interface Handlers {
@@ -50,6 +54,8 @@ export interface LogEntry {
   meta?: unknown;
 }
 
+export type Transport = "webhook" | "websocket" | "listener";
+
 export interface LiveBot {
   adapter: WebexAdapter;
   /** The bot's own token, for checks a user can't make (e.g. reading its DM room). */
@@ -65,6 +71,7 @@ export interface LiveBot {
   /** Thread ID the adapter uses for a group-space thread rooted at `rootMessageId`. */
   threadIdFor(rootMessageId: string): string;
   stop(): Promise<void>;
+  transport: Transport;
   /** The real Webex user who plays the human side. */
   user: WebexClient;
   waitFor<T extends BotEvent["type"]>(type: T, match: (event: EventOf<T>) => boolean, what: string): Promise<EventOf<T>>;
@@ -76,7 +83,7 @@ export function tag(): string {
   return `e2e-${randomBytes(4).toString("hex")}`;
 }
 
-export async function startLiveBot(): Promise<LiveBot> {
+export async function startLiveBot({ transport = "webhook" }: { transport?: Transport } = {}): Promise<LiveBot> {
   const ctx = inject("e2e");
   const env = readEnv();
   const user = new WebexClient(env.userToken);
@@ -86,9 +93,13 @@ export async function startLiveBot(): Promise<LiveBot> {
   const logs: LogEntry[] = [];
   const logger = recordingLogger(logs);
   // No botUserId: the adapter discovers its identity via /people/me, like a fresh deployment.
+  const forwardingSecret = randomBytes(24).toString("hex");
   const adapter = createWebexAdapter({
     botToken: env.botToken,
-    webhookSecret: ctx.webhookSecret,
+    webhookSecret: ctx.webhookSecret || undefined,
+    mode: transport === "websocket" ? "websocket" : "webhook",
+    deviceName: E2E_DEVICE_NAME,
+    webSocketForwardingSecret: forwardingSecret,
     logger,
   });
   const chat = new Chat({ userName: "e2e-bot", adapters: { webex: adapter }, state: createMemoryState(), logger: "silent" });
@@ -135,6 +146,7 @@ export async function startLiveBot(): Promise<LiveBot> {
     record({ type: "modalClose", event });
     await guard(() => handlers.modalClose?.(event));
   });
+  // In websocket mode this connects, and resolves once Webex has accepted the connection.
   await chat.initialize();
 
   const pending = new Set<Promise<unknown>>();
@@ -156,7 +168,27 @@ export async function startLiveBot(): Promise<LiveBot> {
       res.end(String(error));
     }
   });
-  await listen(server, ctx.port);
+  if (transport !== "websocket") {
+    await listen(server, ctx.port);
+  }
+
+  const listenerAbort = new AbortController();
+  const listenerTasks: Promise<unknown>[] = [];
+  if (transport === "listener") {
+    const response = await adapter.startWebSocketListener(
+      { waitUntil: (task) => void listenerTasks.push(task) },
+      30 * 60 * 1000,
+      listenerAbort.signal,
+      `http://localhost:${ctx.port}/api/webhooks/webex`
+    );
+    if (response.status !== 200) {
+      throw new Error(`startWebSocketListener answered ${response.status}: ${await response.text()}`);
+    }
+    await eventually(
+      async () => logs.find((entry) => entry.message === "Webex websocket listener connected"),
+      { timeoutMs: ctx.timeoutMs, intervalMs: 200, what: "the websocket listener to connect" }
+    );
+  }
 
   const waitFor: LiveBot["waitFor"] = (type, match, what) =>
     new Promise((resolve, reject) => {
@@ -203,9 +235,17 @@ export async function startLiveBot(): Promise<LiveBot> {
         ...extra,
       }),
     threadIdFor: (rootMessageId) => adapter.encodeThreadId({ roomId: ctx.roomId, rootMessageId }),
+    transport,
     stop: async () => {
+      listenerAbort.abort();
+      await Promise.allSettled(listenerTasks);
       await Promise.allSettled([...pending]);
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (transport === "websocket") {
+        // Chat's shutdown disconnects the adapter, which closes the socket and deletes its device.
+        await chat.shutdown();
+      } else {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
       if (!ctx.keep && !ctx.ownsRoom) {
         await cleanUpMessages(ctx, user, botApi, startedAt);
       }

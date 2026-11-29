@@ -3,6 +3,9 @@
  * tunnel (unless WEBEX_E2E_PUBLIC_URL is set), prepares a group space with the
  * bot and the user, and registers real Webex webhooks that point at the tunnel.
  * Everything it creates is removed again in the teardown.
+ *
+ * The websocket suite (`global-setup-websocket.ts`) runs the same setup without
+ * the tunnel and the webhooks: its bot connects out to Webex.
  */
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -16,10 +19,12 @@ export interface E2EContext {
   /** True when the suite created the space (it is deleted afterwards). */
   ownsRoom: boolean;
   port: number;
+  /** The tunnel's URL; empty in the websocket suite, which needs none. */
   publicUrl: string;
   roomId: string;
   timeoutMs: number;
   user: { email: string; id: string; name: string };
+  /** Empty in the websocket suite, which registers no webhooks. */
   webhookSecret: string;
 }
 
@@ -30,8 +35,17 @@ declare module "vitest" {
 }
 
 const WEBHOOK_PREFIX = "chat-adapter-webex-e2e";
+/** The websocket suite's device name, so a crashed run's devices can be found and removed. */
+export const E2E_DEVICE_NAME = "chat-adapter-webex-e2e";
 
-export default async function setup(project: TestProject): Promise<() => Promise<void>> {
+export default function setup(project: TestProject): Promise<() => Promise<void>> {
+  return prepare(project, { webhooks: true });
+}
+
+export async function prepare(
+  project: TestProject,
+  { webhooks }: { webhooks: boolean }
+): Promise<() => Promise<void>> {
   const env = readEnv();
   const bot = new WebexClient(env.botToken);
   const user = new WebexClient(env.userToken);
@@ -54,17 +68,22 @@ export default async function setup(project: TestProject): Promise<() => Promise
       throw new Error("WEBEX_USER_TOKEN must belong to a real Webex user, not the bot.");
     }
 
+    // Either transport alone: a stale webhook would deliver each event a second time.
     await deleteStaleWebhooks(bot);
+    if (!webhooks) {
+      await deleteStaleDevices(bot);
+      cleanups.push(() => deleteStaleDevices(bot));
+    }
 
-    const publicUrl = env.publicUrl ?? (await startNgrok(env.port, cleanups));
+    const publicUrl = webhooks ? (env.publicUrl ?? (await startNgrok(env.port, cleanups))) : "";
     const roomId = env.roomId ?? (await createSpace(bot, userMe, env.keep, cleanups));
     if (env.roomId) {
       await assertMember(user, env.roomId);
       await assertMember(bot, env.roomId);
     }
 
-    const webhookSecret = randomBytes(24).toString("hex");
-    for (const resource of ["messages", "attachmentActions"]) {
+    const webhookSecret = webhooks ? randomBytes(24).toString("hex") : "";
+    for (const resource of webhooks ? ["messages", "attachmentActions"] : []) {
       const webhook = await bot.request<{ id: string }>("POST", "/webhooks", {
         name: `${WEBHOOK_PREFIX}-${resource}`,
         targetUrl: `${publicUrl}/api/webhooks/webex`,
@@ -87,7 +106,9 @@ export default async function setup(project: TestProject): Promise<() => Promise
       webhookSecret,
     };
     project.provide("e2e", context);
-    console.log(`[e2e] bot ${botMe.displayName}, user ${userMe.displayName}, webhooks → ${publicUrl}`);
+    console.log(
+      `[e2e] bot ${botMe.displayName}, user ${userMe.displayName}, ${webhooks ? `webhooks → ${publicUrl}` : "websocket"}`
+    );
   } catch (error) {
     await teardown();
     throw error;
@@ -111,6 +132,12 @@ async function deleteStaleWebhooks(bot: WebexClient): Promise<void> {
   const { items } = await bot.request<{ items: Array<{ id: string; name: string }> }>("GET", "/webhooks?max=100");
   for (const webhook of items.filter((candidate) => candidate.name.startsWith(WEBHOOK_PREFIX))) {
     await bot.request("DELETE", `/webhooks/${webhook.id}`);
+  }
+}
+
+async function deleteStaleDevices(bot: WebexClient): Promise<void> {
+  for (const device of await bot.listDevices()) {
+    if (device.name === E2E_DEVICE_NAME) await bot.deleteDevice(device.url);
   }
 }
 
