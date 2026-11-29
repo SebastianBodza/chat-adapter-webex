@@ -52,6 +52,9 @@ bot.onNewMention(async (thread, message) => {
 | `userName` | `string` | `"webex-bot"` | Bot display name (overridden by the bot's Webex profile on initialization) |
 | `botUserId` | `string` | Auto-detected via `/people/me` | Webex person ID of the bot (skips the `/people/me` call if provided). If the lookup fails at startup, webhooks retry it at most once a minute |
 | `logger` | `Logger` | `ConsoleLogger` | Custom logger instance |
+| `devicesUrl` | `string` | Webex's WDM endpoint | Websocket mode: where the bot registers its device |
+| `deviceName` | `string` | `"chat-sdk-<userName>"` | Websocket mode: the device name Webex lists |
+| `createSocket` | `(url) => WebSocket` | global `WebSocket` | Websocket mode: opens the socket (tests, proxies) |
 
 ## Platform setup
 
@@ -67,6 +70,28 @@ bot.onNewMention(async (thread, message) => {
 6. Add the bot to a Webex space and mention it to verify the integration.
 
 > See the [Webex Webhooks Guide](https://developer.webex.com/messaging/docs/api/guides/webhooks) for details on webhook registration.
+
+### Without a public URL: websocket mode
+
+A bot that can't be reached from the internet (a laptop, a server behind a firewall) can receive messages over Webex's websocket instead of webhooks. It connects out to Webex, as the Webex apps do, so it needs only the bot token and no webhook:
+
+```ts
+const webex = createWebexAdapter({ botToken: process.env.WEBEX_BOT_TOKEN! });
+const bot = new Chat({ userName: "mybot", adapters: { webex }, state });
+bot.onDirectMessage(async (thread, message) => {
+  await thread.post(`You said: ${message.text}`);
+});
+
+await bot.initialize();
+await webex.startWebSocket(); // resolves once connected; rejects if Webex refuses the token
+// on shutdown:
+await webex.stopWebSocket();
+```
+
+- The adapter registers a device, opens its websocket and acks each event. Events on the socket are encrypted, so it uses only their ids and fetches each message or card action from the REST API, as for a webhook. Handlers, threads and cards work the same as with webhooks.
+- Pings every 15 seconds keep the connection alive; a dropped connection reconnects with backoff (up to 30 s), and a device Webex no longer accepts is registered again. `webSocketConnected` tells whether it is connected right now.
+- Run one websocket per bot token: each connected process gets every event. Don't create a webhook for the same bot as well, or each message arrives twice.
+- Needs a runtime with a global `WebSocket` (Node.js 22+), or pass `createSocket`.
 
 ## Features
 

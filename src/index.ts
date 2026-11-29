@@ -40,6 +40,7 @@ import {
 } from "chat";
 import { cardToFallbackText, cardToWebexAdaptiveCard } from "./cards";
 import { WebexFormatConverter } from "./markdown";
+import { uuidOf, WebexMercury, type MercurySocketFactory } from "./websocket";
 import {
   extractWebexModalValues,
   modalToFallbackText,
@@ -215,6 +216,15 @@ export interface WebexAdapterConfig {
   userName?: string;
   /** Shared secret for HMAC-SHA1 webhook signature verification. */
   webhookSecret?: string;
+  /**
+   * Websocket mode (see `startWebSocket`): the WDM devices endpoint to register with
+   * (default: Webex's public one).
+   */
+  devicesUrl?: string;
+  /** Websocket mode: the device name Webex lists for this bot connection. */
+  deviceName?: string;
+  /** Websocket mode: opens the socket (default: the global `WebSocket`). For tests and proxies. */
+  createSocket?: MercurySocketFactory;
 }
 
 export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
@@ -244,8 +254,11 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
   /** When this instance last asked Webex for the bot's identity, and the request in flight. */
   private botIdentityAttemptAt?: number;
   private botIdentityRequest?: Promise<void>;
+  private readonly config: WebexAdapterConfig;
+  private mercury?: WebexMercury;
 
   constructor(config: WebexAdapterConfig) {
+    this.config = config;
     this.botToken = config.botToken;
     this.webhookSecret = config.webhookSecret;
     this.logger = config.logger;
@@ -342,31 +355,80 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
       return new Response("ok", { status: 200 });
     }
 
-    const processTask = (async () => {
-      try {
-        await this.ensureBotIdentity();
-        if (payload.resource === "messages" && payload.event === "created") {
-          await this.handleMessageCreatedWebhook(payload, options);
-        } else if (
-          payload.resource === "attachmentActions" &&
-          payload.event === "created"
-        ) {
-          await this.handleAttachmentActionWebhook(payload, options);
-        }
-      } catch (error) {
-        this.logger.error("Error handling Webex webhook", {
-          resource: payload.resource,
-          event: payload.event,
-          error,
-        });
-      }
-    })();
+    const processTask = this.dispatch(payload, options);
 
     if (options?.waitUntil) {
       options.waitUntil(processTask);
     }
 
     return new Response("ok", { status: 200 });
+  }
+
+  /** Handles one event, from a webhook or the websocket. Never throws. */
+  private async dispatch(
+    payload: WebexWebhookPayload,
+    options?: WebhookOptions,
+    source: "webhook" | "websocket" = "webhook"
+  ): Promise<void> {
+    try {
+      await this.ensureBotIdentity();
+      if (payload.resource === "messages" && payload.event === "created") {
+        await this.handleMessageCreatedWebhook(payload, options);
+      } else if (
+        payload.resource === "attachmentActions" &&
+        payload.event === "created"
+      ) {
+        await this.handleAttachmentActionWebhook(payload, options);
+      }
+    } catch (error) {
+      this.logger.error(`Error handling Webex ${source}`, {
+        resource: payload.resource,
+        event: payload.event,
+        error,
+      });
+    }
+  }
+
+  /**
+   * Receives messages and card actions over Webex's websocket instead of webhooks, so the bot
+   * needs no public URL: it registers a device, connects out to Webex and keeps the connection up
+   * (pings, reconnects with backoff). Events go through the same handling as webhooks. Call after
+   * `chat.initialize()`; resolves once connected, and rejects if Webex refuses the token.
+   */
+  async startWebSocket(): Promise<void> {
+    if (!this.chat) {
+      throw new ValidationError(
+        "webex",
+        "Initialize the Chat instance (chat.initialize()) before startWebSocket()."
+      );
+    }
+    await this.ensureBotIdentity();
+    this.mercury ??= new WebexMercury({
+      token: this.botToken,
+      logger: this.logger,
+      devicesUrl: this.config.devicesUrl,
+      deviceName: this.config.deviceName ?? `chat-sdk-${this._userName}`,
+      createSocket: this.config.createSocket,
+      selfUuid: () => (this._botUserId ? uuidOf(this._botUserId) : undefined),
+      onEvent: (event) =>
+        this.dispatch({
+          resource: event.resource,
+          event: "created",
+          actorId: event.actorId,
+          data: { id: event.id, roomId: event.roomId },
+        }, undefined, "websocket"),
+    });
+    await this.mercury.start();
+  }
+
+  /** Closes the websocket and removes its device from Webex. */
+  async stopWebSocket(): Promise<void> {
+    await this.mercury?.stop();
+  }
+
+  /** Whether the websocket is connected right now. */
+  get webSocketConnected(): boolean {
+    return this.mercury?.connected ?? false;
   }
 
   private async handleMessageCreatedWebhook(
@@ -2683,6 +2745,9 @@ export function createWebexAdapter(
     baseUrl: config?.baseUrl ?? process.env.WEBEX_BASE_URL,
     userName: config?.userName ?? process.env.WEBEX_BOT_USERNAME,
     botUserId: config?.botUserId,
+    devicesUrl: config?.devicesUrl,
+    deviceName: config?.deviceName,
+    createSocket: config?.createSocket,
     logger: config?.logger ?? new ConsoleLogger("info").child("webex"),
   };
 
@@ -2700,6 +2765,8 @@ export {
   ValidationError,
 } from "./shared";
 export { WebexFormatConverter } from "./markdown";
+export { restId, uuidOf } from "./websocket";
+export type { MercuryEvent, MercurySocket, MercurySocketFactory } from "./websocket";
 export type {
   WebexAttachmentAction,
   WebexMessage,
