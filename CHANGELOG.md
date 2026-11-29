@@ -1,5 +1,13 @@
 # @bitbasti/chat-adapter-webex
 
+## 0.4.0
+
+### Minor Changes
+
+- Websocket mode, so a bot needs no public URL: with `mode: "websocket"`, the bot receives messages and card actions over a websocket it opens to Webex instead of webhooks, like Slack's socket mode. `initialize()` registers a device and connects, and `chat.shutdown()` (the adapter's `disconnect()`) closes the socket, deletes the device and waits up to 10 seconds for handlers still running. Each event is looked up through Webex by id and handled exactly like a webhook. The connection pings every 15 seconds, reconnects with backoff, and registers a new device when Webex refuses the old one. If Webex refuses the bot token on a reconnect, it logs an error and stops. In websocket mode `handleWebhook` answers `405` to plain webhooks. Webex doesn't document this path for bots: it is the device (WDM) and websocket (Mercury) path the Webex apps and SDKs use internally. See "Websocket mode" in the README.
+- For serverless functions, `startWebSocketListener(options, durationMs, abortSignal, webhookUrl)` listens for `durationMs` under `options.waitUntil`, acks each event and forwards it to `webhookUrl` with the `x-webex-websocket-token` header, like Slack's `startSocketModeListener` and Discord's `startGatewayListener`. `handleWebhook` accepts forwarded events whose header matches `webSocketForwardingSecret` (`WEBEX_WEBSOCKET_FORWARDING_SECRET`, default: the bot token), in either mode. Events from overlapping listeners are handled once when the webhook route's instances share Chat state (such as Redis); a failed event is released so a redelivery can try again. Failed forwards (network errors, 429, 5xx) are retried, and the listener finishes in-flight events before it stops.
+- New options `mode`, `webSocketForwardingSecret`, `devicesUrl`, `deviceName` and `createSocket`; new types `WebexAdapterMode`, `WebexForwardedWebSocketEvent`, `MercuryEvent`, `MercurySocket` and `MercurySocketFactory`.
+
 ## 0.3.0
 
 ### Minor Changes

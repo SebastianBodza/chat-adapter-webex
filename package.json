@@ -1,6 +1,6 @@
 {
   "name": "@bitbasti/chat-adapter-webex",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Webex adapter for Chat SDK",
   "type": "module",
   "main": "./dist/index.js",
@@ -25,7 +25,8 @@
     "test": "vitest run --coverage",
     "test:unit": "vitest run src",
     "test:integration": "vitest run test/integration",
-    "test:e2e": "npm run build && npm run typecheck:e2e && vitest run --config vitest.e2e.config.ts",
+    "test:e2e": "npm run build && npm run typecheck:e2e && vitest run --config vitest.e2e.config.ts && vitest run --config vitest.e2e-websocket.config.ts",
+    "test:e2e:websocket": "npm run build && npm run typecheck:e2e && vitest run --config vitest.e2e-websocket.config.ts",
     "typecheck:e2e": "tsc -p tsconfig.e2e.json",
     "test:watch": "vitest",
     "check:package": "publint --strict",

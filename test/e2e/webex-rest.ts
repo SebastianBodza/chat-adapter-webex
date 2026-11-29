@@ -10,6 +10,7 @@ export interface WebexPersonInfo {
   emails: string[];
   id: string;
   nickName?: string;
+  orgId?: string;
   type?: string;
 }
 
@@ -107,6 +108,33 @@ export class WebexClient {
   /** Submits an Adaptive Card the way a Webex client does when a person presses a submit button. */
   submitCard(messageId: string, inputs: Record<string, string>): Promise<{ id: string }> {
     return this.request("POST", "/attachment/actions", { type: "submit", messageId, inputs });
+  }
+
+  /**
+   * The bot's websocket devices (Webex's WDM service, on the host its service catalog lists for
+   * the org). Not part of the documented REST API; the websocket tests use it to check cleanup.
+   */
+  async listDevices(): Promise<Array<{ name?: string; url: string }>> {
+    const me = await this.me();
+    const org = Buffer.from(String(me.orgId), "base64").toString("utf8").split("/").pop() ?? "";
+    const headers = { authorization: `Bearer ${this.token}` };
+    const catalog = await fetch(
+      `https://u2c.wbx2.com/u2c/api/v1/limited/catalog?format=hostmap&orgId=${encodeURIComponent(org)}`,
+      { headers }
+    );
+    const wdm = ((await catalog.json()) as { serviceLinks?: { wdm?: string } }).serviceLinks?.wdm;
+    if (!wdm) throw new Error(`Webex's service catalog lists no WDM host (${catalog.status})`);
+    const response = await fetch(`${wdm}/devices`, { headers });
+    // WDM answers 404 when the bot has no devices.
+    if (response.status === 404) return [];
+    if (!response.ok) throw new WebexApiError(response.status, "listing devices failed");
+    return ((await response.json()) as { devices?: Array<{ name?: string; url: string }> }).devices ?? [];
+  }
+
+  async deleteDevice(url: string): Promise<void> {
+    const response = await fetch(url, { method: "DELETE", headers: { authorization: `Bearer ${this.token}` } });
+    // 404: already gone.
+    if (!response.ok && response.status !== 404) throw new WebexApiError(response.status, "deleting device failed");
   }
 
   async download(url: string): Promise<{ bytes: Uint8Array; contentType: string | null; disposition: string | null }> {
