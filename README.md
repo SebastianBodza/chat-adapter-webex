@@ -78,6 +78,12 @@ bot.onNewMention(async (thread, message) => {
 
 A bot that can't be reached from the internet (a laptop, a server behind a firewall) can receive messages and card actions over a websocket instead of webhooks. The bot connects out to Webex, so it needs only its token: no public URL and no webhook.
 
+The example keeps Chat's state in memory, so it also needs the memory state adapter:
+
+```bash
+npm install chat @bitbasti/chat-adapter-webex @chat-adapter/state-memory
+```
+
 > **Not a documented Webex API.** Webex documents webhooks as the way bots receive events. This mode uses Webex's internal device registration (WDM) and event websocket (Mercury), the same path the Webex apps, the [webex-js-sdk](https://github.com/webex/webex-js-sdk) and the [`webex_bot`](https://github.com/fbradyirl/webex_bot) Python library use. It works with bot tokens today, but Webex can change it without notice. Use webhooks where you can expose a URL.
 
 ```ts
@@ -104,7 +110,8 @@ await bot.shutdown(); // closes the socket and deletes the device
 
 - `initialize()` registers a device and connects; `chat.shutdown()` calls the adapter's `disconnect()`, which closes the socket and deletes the device. In websocket mode `handleWebhook` answers `405` to plain webhooks, as Slack's socket mode does.
 - Events on the socket are encrypted, so the adapter uses only their ids: it looks each message or card action up through Webex and handles it exactly like a webhook. Handlers, thread IDs, cards and modals are the same as with webhooks.
-- Events that are already acked when the connection closes are still handled before `disconnect()` returns.
+- `disconnect()` finishes the events Webex already delivered, and waits up to 10 seconds for handlers still running on them, so Chat doesn't close its state under them. A handler that calls `chat.shutdown()` itself waits out those 10 seconds; one that runs longer is left running, with a warning.
+- If Webex later refuses the bot token (revoked, or the bot deleted), the connection stops and logs an error instead of retrying.
 - The device is registered on the host Webex's service catalog lists for the bot's org (a device on another region's host connects but receives nothing). Set `devicesUrl` to override it.
 - Pings every 15 seconds keep the connection alive; a dropped connection reconnects with backoff (up to 30 s), and a device Webex no longer accepts is registered again.
 - Every connected device gets every event, so run one connection per bot token, and don't also register a webhook for the bot, or each message arrives twice.

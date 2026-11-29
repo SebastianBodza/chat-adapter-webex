@@ -218,8 +218,15 @@ export class WebexMercury {
       // A bad token never gets better: fail the start instead of retrying forever.
       if (status === 401 || status === 403) {
         this.stopped = true;
-        this.firstConnect?.reject(e);
-        this.firstConnect = undefined;
+        if (this.firstConnect) {
+          this.firstConnect.reject(e);
+          this.firstConnect = undefined;
+        } else {
+          // Connected before, so nobody awaits the start: say why events stop arriving.
+          this.o.logger.error("Webex websocket: Webex refused the bot token, not reconnecting", {
+            status,
+          });
+        }
         return;
       }
       this.o.logger.warn("Webex websocket: device registration failed", { error: e });

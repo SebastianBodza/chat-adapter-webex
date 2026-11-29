@@ -260,6 +260,11 @@ const WEBSOCKET_FORWARDING_HEADER = "x-webex-websocket-token";
 const WEBSOCKET_DEDUPE_MS = 10 * 60 * 1000;
 const WEBSOCKET_FORWARD_ATTEMPTS = 3;
 const WEBSOCKET_FORWARD_RETRY_MS = 1000;
+/**
+ * How long `disconnect()` waits for handlers still running on websocket events. Bounded, so a
+ * handler that calls `chat.shutdown()` itself (and so waits for its own shutdown) can't hang it.
+ */
+const WEBSOCKET_HANDLER_WAIT_MS = 10_000;
 
 export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
   readonly name = WEBEX_PREFIX;
@@ -294,6 +299,15 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
   private mercury?: WebexMercury;
   /** Bumped by `disconnect()`, so a start still looking up the org doesn't connect afterwards. */
   private webSocketGeneration = 0;
+  /** Handlers Chat runs for websocket events; `disconnect()` waits for them. */
+  private readonly webSocketHandlers = new Set<Promise<unknown>>();
+  private readonly webSocketOptions: WebhookOptions = {
+    waitUntil: (task) => {
+      const tracked = Promise.resolve(task).catch(() => undefined);
+      this.webSocketHandlers.add(tracked);
+      void tracked.finally(() => this.webSocketHandlers.delete(tracked));
+    },
+  };
 
   constructor(config: WebexAdapterConfig) {
     this.config = config;
@@ -570,7 +584,7 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
       return;
     }
     const mercury = this.createMercury((event) =>
-      this.dispatch(this.webSocketPayload(event), undefined, "websocket")
+      this.dispatch(this.webSocketPayload(event), this.webSocketOptions, "websocket")
     );
     this.mercury = mercury;
     try {
@@ -718,14 +732,39 @@ export class WebexAdapter implements Adapter<WebexThreadId, WebexMessage> {
     }
   }
 
-  /** Closes the websocket (websocket mode) and deletes its device. No-op otherwise. */
+  /**
+   * Closes the websocket (websocket mode), deletes its device, and waits up to 10 seconds for
+   * handlers still running on its events, so Chat doesn't close its state under them. No-op
+   * otherwise.
+   */
   async disconnect(): Promise<void> {
     this.webSocketGeneration++;
     const mercury = this.mercury;
     this.mercury = undefined;
     if (mercury) {
       await mercury.stop();
+      await this.waitForWebSocketHandlers();
       this.logger.info("Webex websocket disconnected");
+    }
+  }
+
+  private async waitForWebSocketHandlers(): Promise<void> {
+    if (this.webSocketHandlers.size === 0) {
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = await Promise.race([
+      Promise.allSettled([...this.webSocketHandlers]).then(() => false),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(true), WEBSOCKET_HANDLER_WAIT_MS);
+      }),
+    ]);
+    clearTimeout(timer);
+    if (timedOut) {
+      this.logger.warn("Webex websocket: handlers still running at shutdown, not waiting longer", {
+        handlers: this.webSocketHandlers.size,
+        waitedMs: WEBSOCKET_HANDLER_WAIT_MS,
+      });
     }
   }
 

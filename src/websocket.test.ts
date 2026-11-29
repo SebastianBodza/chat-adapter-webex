@@ -262,6 +262,34 @@ describe("WebexMercury", () => {
     await m.stop();
   });
 
+  it("logs and stops when Webex refuses the token on a reconnect", async () => {
+    vi.useFakeTimers();
+    let registrations = 0;
+    const log = { ...logger, error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn(), child: () => log };
+    const { m, sockets } = setup(
+      async (url) => {
+        if (url.includes("/devices")) {
+          registrations++;
+          return registrations === 1 ? device() : new Response("", { status: 401 });
+        }
+        return new Response("", { status: 404 });
+      },
+      { logger: log as never }
+    );
+    const started = m.start();
+    await vi.advanceTimersByTimeAsync(0);
+    sockets[0].open();
+    sockets[0].receive({ id: "buf", data: { eventType: "mercury.buffer_state" } });
+    await started;
+    // Webex drops the device (e.g. the token was revoked); the new registration is refused.
+    sockets[0].close(4401, "unauthorized");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(registrations).toBe(2);
+    expect(sockets).toHaveLength(1);
+    expect(log.error).toHaveBeenCalledWith(expect.stringMatching(/refused the bot token/), { status: 401 });
+    await m.stop();
+  });
+
   it("closes a connection that stops answering pings", async () => {
     vi.useFakeTimers();
     const { m, sockets } = setup(async (url) => (url.includes("/devices") ? device() : new Response("", { status: 404 })));
@@ -364,6 +392,57 @@ describe("adapter websocket mode", () => {
     await adapter.disconnect();
     expect(sockets[0].readyState).toBe(3);
     expect(fetchMock).toHaveBeenCalledWith("https://wdm.example/devices/d1", expect.objectContaining({ method: "DELETE" }));
+  });
+
+  it("disconnect waits for handlers still running on websocket events", async () => {
+    stubWebex();
+    const { adapter, sockets, processMessage, chat } = await makeAdapter({ mode: "websocket" });
+    let finish!: () => void;
+    let handlerDone = false;
+    processMessage.mockImplementation((_a, _t, _m, options?: { waitUntil?: (task: Promise<unknown>) => void }) => {
+      const task = new Promise<void>((resolve) => (finish = resolve)).then(() => {
+        handlerDone = true;
+      });
+      options?.waitUntil?.(task);
+      return task;
+    });
+    await adapter.initialize(chat as never);
+    sockets[0].receive(activity("post"));
+    await vi.waitFor(() => expect(processMessage).toHaveBeenCalledTimes(1));
+
+    let disconnected = false;
+    const disconnecting = adapter.disconnect().then(() => (disconnected = true));
+    await flush();
+    await flush();
+    expect(disconnected).toBe(false);
+    finish();
+    await disconnecting;
+    expect(handlerDone).toBe(true);
+  });
+
+  it("disconnect stops waiting for a handler after 10 seconds", async () => {
+    stubWebex();
+    const { adapter, sockets, processMessage, chat } = await makeAdapter({ mode: "websocket" });
+    processMessage.mockImplementation((_a, _t, _m, options?: { waitUntil?: (task: Promise<unknown>) => void }) => {
+      // A handler that never finishes, e.g. one waiting on its own chat.shutdown().
+      options?.waitUntil?.(new Promise(() => {}));
+    });
+    await adapter.initialize(chat as never);
+    sockets[0].receive(activity("post"));
+    await vi.waitFor(() => expect(processMessage).toHaveBeenCalledTimes(1));
+
+    vi.useFakeTimers();
+    try {
+      let disconnected = false;
+      const disconnecting = adapter.disconnect().then(() => (disconnected = true));
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(disconnected).toBe(false);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await disconnecting;
+      expect(disconnected).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("refuses plain webhooks in websocket mode", async () => {
